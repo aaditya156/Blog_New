@@ -30,6 +30,10 @@ export interface BlogItem {
   views: number;
   likes: string[];
   semanticScore?: number;
+  finalScore?: number;
+  engagementScore?: number;
+  freshnessScore?: number;
+  popularityScore?: number;
   createdAt: string;
   updatedAt: string;
 }

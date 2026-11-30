@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 
 export default function HomePage() {
-  const { BLOG_API } = useApp();
+  const { BLOG_API, token } = useApp();
   const [recommendedBlogs, setRecommendedBlogs] = useState<BlogItem[]>([]);
   const [trendingBlogs, setTrendingBlogs] = useState<BlogItem[]>([]);
   const [latestBlogs, setLatestBlogs] = useState<BlogItem[]>([]);
@@ -42,7 +42,10 @@ export default function HomePage() {
           blogIds: interactionIds,
           limit: 3,
         },
-        { timeout: 7000 }
+        {
+          timeout: 7000,
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        }
       );
 
       if (res.data.success && res.data.blogs?.length > 0) {

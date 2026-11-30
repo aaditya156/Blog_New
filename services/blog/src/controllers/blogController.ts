@@ -1,8 +1,13 @@
 import { Request, Response } from "express";
 import { Blog } from "../model/Blog";
+import { UserInteraction } from "../model/UserInteraction";
+import { UserPreference } from "../model/UserPreference";
 import { TryCatch } from "../utils/TryCatch";
 import { BlogAuthenticatedRequest } from "../middleware/isAuth";
 import { querySimilarBlogsFromChroma } from "../utils/chroma";
+import { rankCandidateBlogs } from "../utils/multiFactorRanking";
+import { getRankingConfig } from "../utils/rankingConfig";
+import { publishInteractionEvent } from "../utils/interactionPublisher";
 
 /**
  * Calculates the cosine similarity between two numeric vectors.
@@ -30,29 +35,48 @@ export const cosineSimilarity = (vecA: number[], vecB: number[]): number => {
   return dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
 };
 
-// @desc   Get semantic personalized recommendation feed using ChromaDB and cosine similarity
+// @desc   Get multi-factor personalized recommendation feed using ChromaDB ANN and reranking
 // @route  POST /api/v1/blog/semantic-feed or GET /api/v1/blog/semantic-feed
 export const getSemanticPersonalizedFeed = TryCatch(async (req: Request, res: Response) => {
   let userVector: number[] | null = null;
   const excludeIds = new Set<string>();
+  const rankingConfig = getRankingConfig();
+
   const requestedLimit = Math.min(
     50,
     Math.max(1, parseInt((req.query.limit as string) || (req.body?.limit as string) || "6", 10))
   );
 
-  // 1. Direct userVector from body or query
+  // 0. Server-Side Persistent Preference Check (if authenticated)
+  const authUserId = (req as BlogAuthenticatedRequest).user?._id;
+  if (authUserId) {
+    const userPref = await UserPreference.findOne({ userId: authUserId }).lean();
+    if (userPref) {
+      // Exclude all previously consumed/interacted blogs
+      if (Array.isArray(userPref.interactedBlogIds) && userPref.interactedBlogIds.length > 0) {
+        userPref.interactedBlogIds.forEach((id) => excludeIds.add(id));
+      }
+      // Use stored normalized interest vector if valid
+      if (Array.isArray(userPref.interestVector) && userPref.interestVector.length === 384) {
+        userVector = userPref.interestVector;
+      }
+    }
+  }
+
+  // 1. Validated userVector from body or query (Do not trust arbitrary non-384d vectors)
+  let candidateVector: number[] | null = null;
   if (req.body && Array.isArray(req.body.userVector)) {
-    userVector = req.body.userVector.map((v: any) => Number(v)).filter((v: any) => !isNaN(v));
+    candidateVector = req.body.userVector.map((v: any) => Number(v)).filter((v: any) => !isNaN(v));
   } else if (req.query.userVector) {
     try {
       const raw = req.query.userVector;
       const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
       if (Array.isArray(parsed)) {
-        userVector = parsed.map((v: any) => Number(v)).filter((v: any) => !isNaN(v));
+        candidateVector = parsed.map((v: any) => Number(v)).filter((v: any) => !isNaN(v));
       }
     } catch {
       if (typeof req.query.userVector === "string") {
-        userVector = req.query.userVector
+        candidateVector = req.query.userVector
           .split(",")
           .map((v) => Number(v.trim()))
           .filter((v) => !isNaN(v));
@@ -60,12 +84,17 @@ export const getSemanticPersonalizedFeed = TryCatch(async (req: Request, res: Re
     }
   }
 
+  if (candidateVector && candidateVector.length === 384) {
+    const norm = Math.sqrt(candidateVector.reduce((acc, val) => acc + val * val, 0)) || 1;
+    userVector = candidateVector.map((val) => val / norm);
+  }
+
   // 2. Single blogId (e.g., "Related Articles" on Blog Detail page)
   const singleBlogId = (req.query.blogId as string) || req.body?.blogId;
   if (!userVector && singleBlogId) {
     excludeIds.add(singleBlogId);
     const targetBlog = await Blog.findById(singleBlogId).lean();
-    if (targetBlog && targetBlog.embedding && targetBlog.embedding.length > 0) {
+    if (targetBlog && targetBlog.embedding && targetBlog.embedding.length === 384) {
       userVector = targetBlog.embedding;
     }
   }
@@ -109,86 +138,110 @@ export const getSemanticPersonalizedFeed = TryCatch(async (req: Request, res: Re
     const topBlog = await Blog.findOne({ isPublished: true, "embedding.0": { $exists: true } })
       .sort({ score: -1, views: -1 })
       .lean();
-    if (topBlog && topBlog.embedding && topBlog.embedding.length > 0) {
+    if (topBlog && topBlog.embedding && topBlog.embedding.length === 384) {
       userVector = topBlog.embedding;
     }
   }
 
-  // Query ChromaDB first for fast ANN search
-  if (userVector && userVector.length > 0) {
+  // Determine candidate pool size (retrieve sufficiently large candidate set before reranking)
+  const candidatePoolSize = Math.max(
+    rankingConfig.minCandidatePoolSize,
+    requestedLimit * rankingConfig.candidatePoolMultiplier + excludeIds.size
+  );
+
+  // 1. Primary Vector Retrieval & Multi-Factor Reranking (ChromaDB)
+  if (userVector && userVector.length === 384) {
     try {
-      const chromaMatches = await querySimilarBlogsFromChroma(userVector, requestedLimit + excludeIds.size + 10);
+      const chromaMatches = await querySimilarBlogsFromChroma(userVector, candidatePoolSize);
 
       if (chromaMatches && chromaMatches.length > 0) {
-        // Filter out excluded blog IDs (e.g. the article currently being read)
-        const filteredMatches = chromaMatches.filter((m) => !excludeIds.has(m.id)).slice(0, requestedLimit);
+        // Exclude consumed blogs
+        const filteredMatches = chromaMatches.filter((m) => !excludeIds.has(m.id));
+        const similarityMap = new Map(filteredMatches.map((m) => [m.id, m.similarity]));
+        const matchIds = Array.from(similarityMap.keys());
 
-        const matchIds = (filteredMatches.length > 0 ? filteredMatches : chromaMatches.slice(0, requestedLimit)).map((m) => m.id);
-        const blogs = await Blog.find({ _id: { $in: matchIds }, isPublished: true }).lean();
+        if (matchIds.length > 0) {
+          const blogs = await Blog.find({ _id: { $in: matchIds }, isPublished: true }).lean();
 
-        const blogMap = new Map(blogs.map((b) => [b._id.toString(), b]));
-        const orderedBlogs = (filteredMatches.length > 0 ? filteredMatches : chromaMatches.slice(0, requestedLimit))
-          .map((match) => {
-            const blog = blogMap.get(match.id);
-            if (!blog) return null;
-            return {
-              ...blog,
-              semanticScore: Math.max(0, Math.min(1, match.similarity)),
-              distance: match.distance,
-            };
-          })
-          .filter(Boolean);
+          const candidatePairs = blogs.map((b) => ({
+            blog: b,
+            semanticSimilarity: similarityMap.get(b._id.toString()) ?? 0,
+          }));
 
-        if (orderedBlogs.length > 0) {
-          return res.status(200).json({
-            success: true,
-            mode: "chromadb_semantic",
-            total: orderedBlogs.length,
-            blogs: orderedBlogs,
-          });
+          const rankedBlogs = rankCandidateBlogs(candidatePairs).slice(0, requestedLimit);
+
+          if (rankedBlogs.length > 0) {
+            return res.status(200).json({
+              success: true,
+              mode: "chromadb_semantic",
+              weights: rankingConfig.weights,
+              total: rankedBlogs.length,
+              blogs: rankedBlogs,
+            });
+          }
         }
       }
     } catch (chromaErr) {
-      console.warn("[Blog Controller] ChromaDB query failed, falling back to in-memory cosine similarity:", chromaErr);
+      console.warn("[Blog Controller] ChromaDB query failed, falling back to in-memory multi-factor ranking:", chromaErr);
     }
 
-    // In-memory fallback if ChromaDB returned no results or is unavailable
-    const blogs = await Blog.find({ isPublished: true }).lean();
+    // 2. In-Memory Fallback with Multi-Factor Scoring
+    const blogs = await Blog.find({ isPublished: true })
+      .limit(Math.max(100, candidatePoolSize))
+      .lean();
 
-    const scoredBlogs = blogs
+    const candidatePairs = blogs
       .filter((blog) => !excludeIds.has(blog._id.toString()))
       .map((blog) => {
         const similarity =
-          blog.embedding && Array.isArray(blog.embedding) && blog.embedding.length > 0
+          blog.embedding && Array.isArray(blog.embedding) && blog.embedding.length === 384
             ? cosineSimilarity(userVector!, blog.embedding)
             : 0;
         return {
-          ...blog,
-          semanticScore: Math.max(0, Math.min(1, similarity)),
+          blog,
+          semanticSimilarity: similarity,
         };
-      })
-      .sort((a, b) => b.semanticScore - a.semanticScore)
-      .slice(0, requestedLimit);
+      });
+
+    const rankedBlogs = rankCandidateBlogs(candidatePairs).slice(0, requestedLimit);
 
     return res.status(200).json({
       success: true,
       mode: "in_memory_semantic",
-      total: scoredBlogs.length,
-      blogs: scoredBlogs,
+      weights: rankingConfig.weights,
+      total: rankedBlogs.length,
+      blogs: rankedBlogs,
     });
   }
 
-  // Fallback to traditional score-based sorting if no vector could be established
+  // 3. Cold-Start / Traditional Fallback (re-weighted across engagement, freshness, and popularity)
   const fallbackBlogs = await Blog.find({ isPublished: true })
-    .sort({ score: -1, views: -1, createdAt: -1 })
-    .limit(requestedLimit)
+    .sort({ createdAt: -1, views: -1 })
+    .limit(Math.max(40, requestedLimit * 2))
     .lean();
+
+  const coldStartWeights = {
+    semantic: 0,
+    engagement: 0.45,
+    freshness: 0.35,
+    popularity: 0.20,
+  };
+
+  const candidatePairs = fallbackBlogs
+    .filter((blog) => !excludeIds.has(blog._id.toString()))
+    .map((blog) => ({
+      blog,
+      semanticSimilarity: 0,
+    }));
+
+  const rankedBlogs = rankCandidateBlogs(candidatePairs, { weights: coldStartWeights }).slice(0, requestedLimit);
 
   return res.status(200).json({
     success: true,
     mode: "traditional_score_fallback",
-    total: fallbackBlogs.length,
-    blogs: fallbackBlogs,
+    weights: coldStartWeights,
+    total: rankedBlogs.length,
+    blogs: rankedBlogs,
   });
 });
 
@@ -276,7 +329,7 @@ export const getBlogById = TryCatch(async (req: Request, res: Response) => {
   });
 });
 
-// @desc   Toggle like / unlike on a blog
+// @desc   Toggle like / unlike on a blog (Atomic & Event-Driven)
 // @route  POST /api/v1/blog/:id/like
 export const toggleLikeBlog = TryCatch(async (req: BlogAuthenticatedRequest, res: Response) => {
   const { id } = req.params;
@@ -297,22 +350,149 @@ export const toggleLikeBlog = TryCatch(async (req: BlogAuthenticatedRequest, res
     });
   }
 
-  const isLiked = blog.likes.includes(userId);
+  const isCurrentlyLiked = blog.likes.includes(userId);
+  let isLiked = false;
+  let likesCount = 0;
 
-  if (isLiked) {
-    blog.likes = blog.likes.filter((uid) => uid !== userId);
+  if (isCurrentlyLiked) {
+    // Atomic unlike to eliminate race conditions
+    const updated = await Blog.findByIdAndUpdate(
+      id,
+      {
+        $pull: { likes: userId },
+        $inc: { likesCount: -1 },
+      },
+      { new: true }
+    );
+
+    isLiked = false;
+    likesCount = Math.max(0, updated?.likesCount ?? (updated?.likes.length || 0));
+
+    // Persist UNLIKE interaction
+    await UserInteraction.create({
+      userId,
+      blogId: id,
+      interactionType: "UNLIKE",
+      timestamp: new Date(),
+    });
+
+    // Publish UNLIKE event asynchronously to RabbitMQ
+    await publishInteractionEvent({
+      eventId: `${userId}_${id}_UNLIKE_${Date.now()}`,
+      userId,
+      blogId: id,
+      interactionType: "UNLIKE",
+      timestamp: new Date().toISOString(),
+    });
   } else {
-    blog.likes.push(userId);
-  }
+    // Atomic like to eliminate race conditions
+    const updated = await Blog.findByIdAndUpdate(
+      id,
+      {
+        $addToSet: { likes: userId },
+        $inc: { likesCount: 1 },
+      },
+      { new: true }
+    );
 
-  blog.likesCount = blog.likes.length;
-  await blog.save();
+    isLiked = true;
+    likesCount = updated?.likesCount ?? (updated?.likes.length || 0);
+
+    // Persist LIKE interaction
+    await UserInteraction.create({
+      userId,
+      blogId: id,
+      interactionType: "LIKE",
+      timestamp: new Date(),
+    });
+
+    // Publish LIKE event asynchronously to RabbitMQ
+    await publishInteractionEvent({
+      eventId: `${userId}_${id}_LIKE_${Date.now()}`,
+      userId,
+      blogId: id,
+      interactionType: "LIKE",
+      timestamp: new Date().toISOString(),
+    });
+  }
 
   return res.status(200).json({
     success: true,
-    message: isLiked ? "Blog unliked" : "Blog liked",
-    likesCount: blog.likes.length,
-    isLiked: !isLiked,
+    message: isLiked ? "Blog liked" : "Blog unliked",
+    likesCount,
+    isLiked,
+  });
+});
+
+// @desc   Track user interaction (e.g., READ, dwell time, scroll depth)
+// @route  POST /api/v1/blog/interactions
+export const trackBlogInteraction = TryCatch(async (req: BlogAuthenticatedRequest, res: Response) => {
+  const userId = req.user?._id;
+  const { blogId, interactionType = "READ", dwellTimeMs, scrollDepth } = req.body;
+
+  // Do not accept arbitrary user IDs from request body for unauthenticated requests
+  if (!userId) {
+    return res.status(200).json({
+      success: true,
+      tracked: false,
+      reason: "anonymous_unauthenticated",
+    });
+  }
+
+  if (!blogId || typeof blogId !== "string") {
+    return res.status(400).json({
+      success: false,
+      message: "Valid blogId is required",
+    });
+  }
+
+  const type = interactionType === "LIKE" || interactionType === "UNLIKE" ? interactionType : "READ";
+
+  // Debounce recent duplicate READ events (within last 15 minutes)
+  if (type === "READ") {
+    const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000);
+    const recentRead = await UserInteraction.findOne({
+      userId,
+      blogId,
+      interactionType: "READ",
+      timestamp: { $gte: fifteenMinutesAgo },
+    });
+
+    if (recentRead) {
+      return res.status(200).json({
+        success: true,
+        tracked: false,
+        reason: "debounced_duplicate_read",
+      });
+    }
+  }
+
+  // Persist interaction document
+  const interaction = await UserInteraction.create({
+    userId,
+    blogId,
+    interactionType: type,
+    timestamp: new Date(),
+    metadata: {
+      dwellTimeMs: typeof dwellTimeMs === "number" ? dwellTimeMs : 0,
+      scrollDepth: typeof scrollDepth === "number" ? scrollDepth : 0,
+    },
+  });
+
+  // Publish interaction event to RabbitMQ
+  await publishInteractionEvent({
+    eventId: `${userId}_${blogId}_${type}_${Date.now()}`,
+    userId,
+    blogId,
+    interactionType: type,
+    timestamp: interaction.timestamp.toISOString(),
+    metadata: interaction.metadata,
+  });
+
+  return res.status(200).json({
+    success: true,
+    tracked: true,
+    interactionId: interaction._id,
   });
 });
 

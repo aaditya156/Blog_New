@@ -69,8 +69,8 @@ export default function BlogDetailPage() {
             setIsLiked(true);
           }
 
-          // Track this post as read in client recommendation history
-          trackBlogRead(id as string);
+          // Track this post as read in client recommendation history and backend
+          trackBlogRead(id as string, token, BLOG_API);
 
           // Fetch semantically similar articles using ChromaDB vector search
           try {

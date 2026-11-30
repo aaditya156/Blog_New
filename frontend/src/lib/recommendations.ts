@@ -7,7 +7,11 @@ const READ_HISTORY_KEY = "blog_semantic_read_history";
 const LIKED_HISTORY_KEY = "blog_semantic_liked_history";
 const MAX_HISTORY_ITEMS = 12;
 
-export function trackBlogRead(blogId: string): void {
+export function trackBlogRead(
+  blogId: string,
+  token?: string | null,
+  apiBase?: string
+): void {
   if (typeof window === "undefined" || !blogId) return;
 
   try {
@@ -21,6 +25,29 @@ export function trackBlogRead(blogId: string): void {
     );
 
     localStorage.setItem(READ_HISTORY_KEY, JSON.stringify(updated));
+
+    // Asynchronously report to backend interaction tracking API if authenticated
+    const authToken = token || localStorage.getItem("blog_auth_token");
+    if (authToken) {
+      const baseUrl =
+        apiBase ||
+        process.env.NEXT_PUBLIC_BLOG_SERVICE_URL ||
+        "http://localhost:4003/api/v1/blog";
+
+      fetch(`${baseUrl}/interactions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          blogId,
+          interactionType: "READ",
+        }),
+      }).catch(() => {
+        // Silently tolerate network blips on background interaction beacon
+      });
+    }
   } catch (e) {
     console.warn("Failed to track blog read:", e);
   }

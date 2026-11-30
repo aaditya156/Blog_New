@@ -3,6 +3,7 @@ import dotenv from "dotenv";
 import cors from "cors";
 import { connectDB } from "./utils/db";
 import { startRabbitMQConsumer } from "./utils/consumer";
+import { startInteractionConsumer } from "./utils/interactionConsumer";
 import blogRoutes from "./routes/blogRoutes";
 
 dotenv.config();
@@ -10,9 +11,10 @@ dotenv.config();
 const app = express();
 const PORT = process.env.PORT || 4003;
 
-// Initialize Database connection and RabbitMQ Consumer
+// Initialize Database connection and RabbitMQ Consumers
 connectDB();
 startRabbitMQConsumer();
+startInteractionConsumer();
 
 // Middlewares
 app.use(express.json());
