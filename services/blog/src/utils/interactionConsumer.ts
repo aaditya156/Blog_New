@@ -4,6 +4,7 @@ import { UserInteraction } from "../model/UserInteraction";
 import { UserPreference } from "../model/UserPreference";
 import { calculateWeightedPreferenceVector } from "./preferenceAggregation";
 import { InteractionEventMessage } from "./interactionPublisher";
+import { bumpUserFeedVersion } from "./redis";
 
 type ChannelModel = Awaited<ReturnType<typeof amqp.connect>>;
 
@@ -114,6 +115,7 @@ export async function processUserPreferenceUpdate(event: InteractionEventMessage
   preference.lastUpdated = new Date();
 
   await preference.save();
+  await bumpUserFeedVersion(userId);
   console.log(`[Interaction Consumer] Updated preference vector for user ${userId} (dims: ${interestVector.length}, blogs: ${interactedBlogIds.length})`);
 }
 

@@ -8,6 +8,15 @@ import { querySimilarBlogsFromChroma } from "../utils/chroma";
 import { rankCandidateBlogs } from "../utils/multiFactorRanking";
 import { getRankingConfig } from "../utils/rankingConfig";
 import { publishInteractionEvent } from "../utils/interactionPublisher";
+import {
+  getCachedFeed,
+  setCachedFeed,
+  buildFeedCacheKey,
+  getUserFeedVersion,
+  getGlobalFeedVersion,
+  bumpUserFeedVersion,
+  bumpGlobalFeedVersion,
+} from "../utils/redis";
 
 /**
  * Calculates the cosine similarity between two numeric vectors.
@@ -38,6 +47,7 @@ export const cosineSimilarity = (vecA: number[], vecB: number[]): number => {
 // @desc   Get multi-factor personalized recommendation feed using ChromaDB ANN and reranking
 // @route  POST /api/v1/blog/semantic-feed or GET /api/v1/blog/semantic-feed
 export const getSemanticPersonalizedFeed = TryCatch(async (req: Request, res: Response) => {
+  const startTime = Date.now();
   let userVector: number[] | null = null;
   const excludeIds = new Set<string>();
   const rankingConfig = getRankingConfig();
@@ -47,8 +57,35 @@ export const getSemanticPersonalizedFeed = TryCatch(async (req: Request, res: Re
     Math.max(1, parseInt((req.query.limit as string) || (req.body?.limit as string) || "6", 10))
   );
 
-  // 0. Server-Side Persistent Preference Check (if authenticated)
   const authUserId = (req as BlogAuthenticatedRequest).user?._id;
+  const singleBlogId = (req.query.blogId as string) || req.body?.blogId;
+  const feedType = singleBlogId ? "related" : "personalized";
+
+  // Check Redis Cache before expensive vector retrieval & database queries
+  const [userVersion, globalVersion] = await Promise.all([
+    authUserId ? getUserFeedVersion(authUserId) : Promise.resolve(1),
+    getGlobalFeedVersion(),
+  ]);
+
+  const cacheKey = buildFeedCacheKey({
+    userId: authUserId,
+    feedType,
+    limit: requestedLimit,
+    singleBlogId,
+    userVersion,
+    globalVersion,
+  });
+
+  const cachedFeed = await getCachedFeed<any>(cacheKey);
+  if (cachedFeed) {
+    return res.status(200).json({
+      ...cachedFeed,
+      fromCache: true,
+      cachedAtVersion: { user: userVersion, global: globalVersion },
+    });
+  }
+
+  // 0. Server-Side Persistent Preference Check (if authenticated)
   if (authUserId) {
     const userPref = await UserPreference.findOne({ userId: authUserId }).lean();
     if (userPref) {
@@ -90,7 +127,6 @@ export const getSemanticPersonalizedFeed = TryCatch(async (req: Request, res: Re
   }
 
   // 2. Single blogId (e.g., "Related Articles" on Blog Detail page)
-  const singleBlogId = (req.query.blogId as string) || req.body?.blogId;
   if (!userVector && singleBlogId) {
     excludeIds.add(singleBlogId);
     const targetBlog = await Blog.findById(singleBlogId).lean();
@@ -171,12 +207,21 @@ export const getSemanticPersonalizedFeed = TryCatch(async (req: Request, res: Re
           const rankedBlogs = rankCandidateBlogs(candidatePairs).slice(0, requestedLimit);
 
           if (rankedBlogs.length > 0) {
-            return res.status(200).json({
+            const payload = {
               success: true,
               mode: "chromadb_semantic",
               weights: rankingConfig.weights,
               total: rankedBlogs.length,
               blogs: rankedBlogs,
+            };
+            const computationLatencyMs = Date.now() - startTime;
+            console.log(`[Cache MISS] key="${cacheKey}" computationLatency=${computationLatencyMs}ms`);
+            await setCachedFeed(cacheKey, payload);
+
+            return res.status(200).json({
+              ...payload,
+              fromCache: false,
+              computationLatencyMs,
             });
           }
         }
@@ -204,13 +249,21 @@ export const getSemanticPersonalizedFeed = TryCatch(async (req: Request, res: Re
       });
 
     const rankedBlogs = rankCandidateBlogs(candidatePairs).slice(0, requestedLimit);
-
-    return res.status(200).json({
+    const inMemoryPayload = {
       success: true,
       mode: "in_memory_semantic",
       weights: rankingConfig.weights,
       total: rankedBlogs.length,
       blogs: rankedBlogs,
+    };
+    const computationLatencyMs = Date.now() - startTime;
+    console.log(`[Cache MISS] key="${cacheKey}" computationLatency=${computationLatencyMs}ms`);
+    await setCachedFeed(cacheKey, inMemoryPayload);
+
+    return res.status(200).json({
+      ...inMemoryPayload,
+      fromCache: false,
+      computationLatencyMs,
     });
   }
 
@@ -235,13 +288,21 @@ export const getSemanticPersonalizedFeed = TryCatch(async (req: Request, res: Re
     }));
 
   const rankedBlogs = rankCandidateBlogs(candidatePairs, { weights: coldStartWeights }).slice(0, requestedLimit);
-
-  return res.status(200).json({
+  const coldStartPayload = {
     success: true,
     mode: "traditional_score_fallback",
     weights: coldStartWeights,
     total: rankedBlogs.length,
     blogs: rankedBlogs,
+  };
+  const computationLatencyMs = Date.now() - startTime;
+  console.log(`[Cache MISS] key="${cacheKey}" computationLatency=${computationLatencyMs}ms`);
+  await setCachedFeed(cacheKey, coldStartPayload);
+
+  return res.status(200).json({
+    ...coldStartPayload,
+    fromCache: false,
+    computationLatencyMs,
   });
 });
 
@@ -416,6 +477,10 @@ export const toggleLikeBlog = TryCatch(async (req: BlogAuthenticatedRequest, res
     });
   }
 
+  // Invalidate cached recommendations for user & global engagement
+  bumpUserFeedVersion(userId).catch(() => {});
+  bumpGlobalFeedVersion().catch(() => {});
+
   return res.status(200).json({
     success: true,
     message: isLiked ? "Blog liked" : "Blog unliked",
@@ -488,6 +553,9 @@ export const trackBlogInteraction = TryCatch(async (req: BlogAuthenticatedReques
     timestamp: interaction.timestamp.toISOString(),
     metadata: interaction.metadata,
   });
+
+  // Invalidate cached recommendations for user
+  bumpUserFeedVersion(userId).catch(() => {});
 
   return res.status(200).json({
     success: true,

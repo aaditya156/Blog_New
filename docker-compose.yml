@@ -50,6 +50,21 @@ services:
       - blog_network
 
   # ----------------------------------------------------
+  # Infrastructure: Redis Cache
+  # ----------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: blog_redis
+    restart: always
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - blog_network
+
+  # ----------------------------------------------------
   # Service: User Microservice
   # ----------------------------------------------------
   user-service:
@@ -122,6 +137,7 @@ services:
       JWT_SECRET: supersecretjwtkey123
       RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
       CHROMA_URL: http://chromadb:8000
+      REDIS_URL: redis://redis:6379
       CLIENT_URL: http://localhost:3000
       CLOUDINARY_CLOUD_NAME: oikuwsgd
       CLOUDINARY_API_KEY: 286656294931583
@@ -130,6 +146,7 @@ services:
       - mongo
       - rabbitmq
       - chromadb
+      - redis
     networks:
       - blog_network
 
@@ -159,6 +176,7 @@ volumes:
   mongo_data:
   rabbitmq_data:
   chroma_data:
+  redis_data:
 
 networks:
   blog_network:

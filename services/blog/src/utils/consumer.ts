@@ -2,6 +2,7 @@ import amqp from "amqplib";
 import { Blog } from "../model/Blog";
 import { generateEmbedding } from "./embeddings";
 import { upsertBlogToChroma, deleteBlogFromChroma } from "./chroma";
+import { bumpGlobalFeedVersion } from "./redis";
 
 type ChannelModel = Awaited<ReturnType<typeof amqp.connect>>;
 
@@ -90,6 +91,7 @@ export const startRabbitMQConsumer = async (): Promise<void> => {
               );
 
               console.log(`[Blog Service] Successfully synced new blog ${blogData._id} with embedding and ChromaDB`);
+              await bumpGlobalFeedVersion();
               break;
             }
 
@@ -134,6 +136,7 @@ export const startRabbitMQConsumer = async (): Promise<void> => {
               );
 
               console.log(`[Blog Service] Successfully synced blog update ${blogId} with embedding and ChromaDB`);
+              await bumpGlobalFeedVersion();
               break;
             }
 
@@ -142,6 +145,7 @@ export const startRabbitMQConsumer = async (): Promise<void> => {
               await Blog.findByIdAndDelete(blogId);
               await deleteBlogFromChroma(blogId);
               console.log(`[Blog Service] Successfully removed deleted blog ${blogId} from MongoDB and ChromaDB`);
+              await bumpGlobalFeedVersion();
               break;
             }
 

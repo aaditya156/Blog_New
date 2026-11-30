@@ -4,6 +4,7 @@ import cors from "cors";
 import { connectDB } from "./utils/db";
 import { startRabbitMQConsumer } from "./utils/consumer";
 import { startInteractionConsumer } from "./utils/interactionConsumer";
+import { getRedisClient, isRedisHealthy } from "./utils/redis";
 import blogRoutes from "./routes/blogRoutes";
 
 dotenv.config();
@@ -11,8 +12,9 @@ dotenv.config();
 const app = express();
 const PORT = process.env.PORT || 4003;
 
-// Initialize Database connection and RabbitMQ Consumers
+// Initialize Database connection, Redis Client, and RabbitMQ Consumers
 connectDB();
+getRedisClient();
 startRabbitMQConsumer();
 startInteractionConsumer();
 
@@ -26,9 +28,14 @@ app.use(
   })
 );
 
-// Health check route
-app.get("/health", (req: Request, res: Response) => {
-  res.status(200).json({ status: "healthy", service: "blog-service" });
+// Health check route with Redis status
+app.get("/health", async (req: Request, res: Response) => {
+  const redisHealthy = await isRedisHealthy();
+  res.status(200).json({
+    status: "healthy",
+    service: "blog-service",
+    redis: redisHealthy ? "connected" : "disconnected",
+  });
 });
 
 // API Routes
