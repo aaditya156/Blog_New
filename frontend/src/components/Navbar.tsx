@@ -4,6 +4,7 @@ import React, { useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useApp } from "../context/AppContext";
+import { NotificationBell } from "./NotificationBell";
 import {
   PenSquare,
   Compass,
@@ -75,6 +76,7 @@ export const Navbar = () => {
         <div className="hidden md:flex items-center gap-4">
           {user ? (
             <div className="flex items-center gap-3">
+              <NotificationBell />
               <Link
                 href={`/profile/${user._id}`}
                 className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-100 hover:bg-slate-200/80 border border-slate-200 transition"
@@ -113,7 +115,8 @@ export const Navbar = () => {
         </div>
 
         {/* Mobile menu toggle */}
-        <div className="md:hidden flex items-center">
+        <div className="md:hidden flex items-center gap-2">
+          {user && <NotificationBell />}
           <button
             onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
             className="p-2 text-slate-600 hover:text-slate-900"

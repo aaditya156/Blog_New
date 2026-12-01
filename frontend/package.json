@@ -6,7 +6,8 @@
     "dev": "next dev -p 3000",
     "build": "next build",
     "start": "next start -p 3000",
-    "lint": "next lint"
+    "lint": "next lint",
+    "test": "tsc src/lib/notifications.ts src/__tests__/notifications.test.ts --outDir .test-dist --module CommonJS --moduleResolution node --target ES2022 --esModuleInterop --skipLibCheck --strict && node --test .test-dist/__tests__/notifications.test.js && rm -rf .test-dist"
   },
   "dependencies": {
     "autoprefixer": "^10.4.19",

@@ -1,4 +1,5 @@
 import Redis from "ioredis";
+import crypto from "crypto";
 
 let redisClient: Redis | null = null;
 let isConnected = false;
@@ -71,11 +72,7 @@ export const isRedisHealthy = async (): Promise<boolean> => {
 
 /**
  * Scalable Versioning & Cache Invalidation:
- * Instead of running O(N) blocking KEYS operations in Redis, we track:
- * 1. user:version:{userId} - incremented on user interactions (LIKE, READ, UNLIKE)
- * 2. global:feed:version   - incremented on global content lifecycle (CREATED, DELETED)
- *
- * Old cache keys naturally expire via their TTL without manual keys-scanning!
+ * Tracks user interaction versions and global publication epochs.
  */
 export const getUserFeedVersion = async (userId: string): Promise<number> => {
   try {
@@ -93,7 +90,7 @@ export const bumpUserFeedVersion = async (userId: string): Promise<number> => {
     const client = getRedisClient();
     if (!client || client.status !== "ready") return 1;
     const newVersion = await client.incr(`user:version:${userId}`);
-    // Keep version key alive for 30 days
+    // Retain version counter key for 30 days
     await client.expire(`user:version:${userId}`, 60 * 60 * 24 * 30);
     console.log(`[Cache INVALIDATE] Bumped feed version for user ${userId} to v${newVersion}`);
     return newVersion;
@@ -128,25 +125,82 @@ export const bumpGlobalFeedVersion = async (): Promise<number> => {
 };
 
 /**
- * Builds isolated, version-controlled cache keys for personalized feeds.
+ * Produces a stable SHA-256 fingerprint from canonicalized recommendation inputs:
+ * 1. Deduplicates interaction blog IDs and sorts them deterministically.
+ * 2. Formats vectors with fixed precision to avoid floating-point jitter.
+ * 3. Incorporates ranking weights so weight configuration changes safely miss old caches.
+ */
+export function createCanonicalInputHash(params: {
+  blogIds?: string[];
+  clientVector?: number[];
+  rankingWeights?: { semantic: number; engagement: number; freshness: number; popularity: number };
+}): string {
+  const parts: string[] = [];
+
+  // Canonicalize blog IDs: deduplicate and sort
+  if (params.blogIds && Array.isArray(params.blogIds) && params.blogIds.length > 0) {
+    const uniqueSorted = Array.from(new Set(params.blogIds.map((s) => String(s).trim()))).filter(Boolean).sort();
+    if (uniqueSorted.length > 0) {
+      parts.push(`ids:${uniqueSorted.join(",")}`);
+    }
+  }
+
+  // Canonicalize client vector if provided (rounded to 4 decimal places)
+  if (params.clientVector && Array.isArray(params.clientVector) && params.clientVector.length === 384) {
+    const formattedVec = params.clientVector.map((v) => Number(v.toFixed(4))).join(",");
+    parts.push(`vec:${formattedVec}`);
+  }
+
+  // Incorporate ranking weights if available
+  if (params.rankingWeights) {
+    const w = params.rankingWeights;
+    parts.push(`w:${w.semantic.toFixed(2)},${w.engagement.toFixed(2)},${w.freshness.toFixed(2)},${w.popularity.toFixed(2)}`);
+  }
+
+  if (parts.length === 0) {
+    return "cold_start";
+  }
+
+  const rawInput = parts.join("|");
+  return crypto.createHash("sha256").update(rawInput).digest("hex").substring(0, 16);
+}
+
+/**
+ * Builds isolated, version-controlled cache keys for all recommendation scenarios.
  */
 export const buildFeedCacheKey = (params: {
   userId?: string;
-  feedType: string;
+  feedType: "personalized" | "related";
   limit: number;
   singleBlogId?: string;
-  userVersion: number;
+  userVersion?: number;
   globalVersion: number;
-  hashParam?: string;
+  inputHash?: string;
+  rankingWeights?: { semantic: number; engagement: number; freshness: number; popularity: number };
 }): string => {
-  const userPart = params.userId ? `u:${params.userId}:v${params.userVersion}` : "anon";
-  const blogPart = params.singleBlogId ? `:blog:${params.singleBlogId}` : "";
-  const hashPart = params.hashParam ? `:p:${params.hashParam}` : "";
-  return `feed:${userPart}:g${params.globalVersion}:${params.feedType}:l:${params.limit}${blogPart}${hashPart}`;
+  const weightsHash = params.rankingWeights
+    ? `w:${params.rankingWeights.semantic.toFixed(2)}_${params.rankingWeights.engagement.toFixed(2)}_${params.rankingWeights.freshness.toFixed(2)}_${params.rankingWeights.popularity.toFixed(2)}`
+    : "w:def";
+
+  // Case 1: Related Articles (Isolated by target blog ID and global version)
+  if (params.feedType === "related" && params.singleBlogId) {
+    return `feed:related:blog:${params.singleBlogId}:g${params.globalVersion}:l:${params.limit}:${weightsHash}`;
+  }
+
+  // Case 2: Authenticated Personalized Feed (Isolated by userId, userVersion, and globalVersion)
+  if (params.userId) {
+    const uVer = params.userVersion ?? 1;
+    return `feed:u:${params.userId}:v${uVer}:g${params.globalVersion}:personalized:l:${params.limit}:${weightsHash}`;
+  }
+
+  // Case 3: Anonymous Feed (Isolated by canonical input hash and globalVersion)
+  const inHash = params.inputHash || "cold_start";
+  return `feed:anon:g${params.globalVersion}:personalized:l:${params.limit}:inp:${inHash}:${weightsHash}`;
 };
 
 /**
  * Retrieves a cached feed payload.
+ * Safely handles corrupted JSON and logs cache events.
  */
 export const getCachedFeed = async <T>(cacheKey: string): Promise<T | null> => {
   const startTime = Date.now();
@@ -157,11 +211,19 @@ export const getCachedFeed = async <T>(cacheKey: string): Promise<T | null> => {
     const data = await client.get(cacheKey);
     const latency = Date.now() - startTime;
 
-    if (data) {
-      console.log(`[Cache HIT] key="${cacheKey}" latency=${latency}ms`);
-      return JSON.parse(data) as T;
-    } else {
+    if (!data) {
       console.log(`[Cache MISS] key="${cacheKey}" latency=${latency}ms`);
+      return null;
+    }
+
+    try {
+      const parsed = JSON.parse(data) as T;
+      console.log(`[Cache HIT] key="${cacheKey}" latency=${latency}ms`);
+      return parsed;
+    } catch (parseError: any) {
+      console.warn(`[Cache Corrupt Warning] JSON parse failure for key="${cacheKey}": ${parseError.message}`);
+      // Remove corrupted cache entry asynchronously and treat as a cache miss
+      client.del(cacheKey).catch(() => {});
       return null;
     }
   } catch (err: any) {
@@ -181,7 +243,7 @@ export const setCachedFeed = async (
 ): Promise<boolean> => {
   try {
     if (!payload || !payload.success || !Array.isArray(payload.blogs) || payload.blogs.length === 0) {
-      return false; // Do not cache empty or failed payloads
+      return false; // Never cache failed or empty payloads
     }
 
     const client = getRedisClient();

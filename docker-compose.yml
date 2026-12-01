@@ -151,6 +151,29 @@ services:
       - blog_network
 
   # ----------------------------------------------------
+  # Service: Notification Microservice
+  # ----------------------------------------------------
+  notification-service:
+    build:
+      context: ./services/notification
+      dockerfile: Dockerfile
+    container_name: notification_service
+    restart: always
+    ports:
+      - "4004:4004"
+    environment:
+      PORT: 4004
+      MONGO_URI: mongodb://mongo:27017/blog_notification_db
+      JWT_SECRET: supersecretjwtkey123
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      CLIENT_URL: http://localhost:3000
+    depends_on:
+      - mongo
+      - rabbitmq
+    networks:
+      - blog_network
+
+  # ----------------------------------------------------
   # Frontend: Next.js Client
   # ----------------------------------------------------
   frontend:
@@ -165,10 +188,13 @@ services:
       NEXT_PUBLIC_USER_SERVICE_URL: http://localhost:4001/api/v1/user
       NEXT_PUBLIC_AUTHOR_SERVICE_URL: http://localhost:4002/api/v1/author
       NEXT_PUBLIC_BLOG_SERVICE_URL: http://localhost:4003/api/v1/blog
+      NEXT_PUBLIC_NOTIFICATION_SERVICE_URL: http://localhost:4004/api/v1/notifications
+      NEXT_PUBLIC_NOTIFICATION_WS_URL: ws://localhost:4004/ws
     depends_on:
       - user-service
       - author-service
       - blog-service
+      - notification-service
     networks:
       - blog_network
 

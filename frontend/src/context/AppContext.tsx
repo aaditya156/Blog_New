@@ -48,6 +48,8 @@ interface AppContextType {
   USER_API: string;
   AUTHOR_API: string;
   BLOG_API: string;
+  NOTIFICATION_API: string;
+  NOTIFICATION_WS_URL: string;
 }
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
@@ -60,6 +62,10 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
   const USER_API = process.env.NEXT_PUBLIC_USER_SERVICE_URL || "http://localhost:4001/api/v1/user";
   const AUTHOR_API = process.env.NEXT_PUBLIC_AUTHOR_SERVICE_URL || "http://localhost:4002/api/v1/author";
   const BLOG_API = process.env.NEXT_PUBLIC_BLOG_SERVICE_URL || "http://localhost:4003/api/v1/blog";
+  const NOTIFICATION_API =
+    process.env.NEXT_PUBLIC_NOTIFICATION_SERVICE_URL || "http://localhost:4004/api/v1/notifications";
+  const NOTIFICATION_WS_URL =
+    process.env.NEXT_PUBLIC_NOTIFICATION_WS_URL || "ws://localhost:4004/ws";
 
   useEffect(() => {
     const savedToken = localStorage.getItem("blog_auth_token");
@@ -107,6 +113,8 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
         USER_API,
         AUTHOR_API,
         BLOG_API,
+        NOTIFICATION_API,
+        NOTIFICATION_WS_URL,
       }}
     >
       {children}

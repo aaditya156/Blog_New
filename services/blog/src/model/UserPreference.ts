@@ -5,6 +5,8 @@ export interface IUserPreference extends Document {
   interestVector: number[]; // 384-dimensional normalized vector
   interactedBlogIds: string[]; // List of consumed blog IDs for exclusion
   processedEventIds: string[]; // Set of recently processed event IDs for idempotency
+  version: number; // Monotonically increasing version counter for optimistic concurrency
+  lastEventTimestamp: Date; // Timestamp of latest processed interaction event
   likeCount: number;
   readCount: number;
   lastUpdated: Date;
@@ -30,6 +32,14 @@ const userPreferenceSchema = new Schema<IUserPreference>(
     processedEventIds: {
       type: [String],
       default: [],
+    },
+    version: {
+      type: Number,
+      default: 0,
+    },
+    lastEventTimestamp: {
+      type: Date,
+      default: () => new Date(0),
     },
     likeCount: {
       type: Number,

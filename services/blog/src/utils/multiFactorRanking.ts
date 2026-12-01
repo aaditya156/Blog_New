@@ -22,6 +22,36 @@ export interface CandidateBlogInput {
 export interface RankedBlogResult extends CandidateBlogInput, MultiFactorComponents {}
 
 /**
+ * Validates that an input vector is strictly 384 dimensions of finite numbers,
+ * rejecting malformed vectors (NaN, Infinity, wrong dimensions, non-numbers),
+ * and safely L2-normalizes valid vectors.
+ */
+export function validateAndNormalizeVector(input: any): number[] | null {
+  if (!Array.isArray(input) || input.length !== 384) {
+    return null;
+  }
+
+  const validNumbers = new Array(384);
+  let sumSquares = 0;
+
+  for (let i = 0; i < 384; i++) {
+    const val = input[i];
+    if (typeof val !== "number" || isNaN(val) || !isFinite(val)) {
+      return null; // Reject malformed vector rather than silently filtering
+    }
+    validNumbers[i] = val;
+    sumSquares += val * val;
+  }
+
+  const norm = Math.sqrt(sumSquares);
+  if (norm === 0 || isNaN(norm) || !isFinite(norm)) {
+    return null;
+  }
+
+  return validNumbers.map((v) => Number((v / norm).toFixed(6)));
+}
+
+/**
  * Normalizes semantic similarity score to [0, 1].
  * In cosine space, similarity can range from -1 to 1; we clamp negatives to 0.
  */

@@ -4,6 +4,7 @@ import cors from "cors";
 import { connectDB } from "./utils/db";
 import { startRabbitMQConsumer } from "./utils/consumer";
 import { startInteractionConsumer } from "./utils/interactionConsumer";
+import { startNotificationOutboxRelay } from "./utils/notificationPublisher";
 import { getRedisClient, isRedisHealthy } from "./utils/redis";
 import blogRoutes from "./routes/blogRoutes";
 
@@ -17,6 +18,7 @@ connectDB();
 getRedisClient();
 startRabbitMQConsumer();
 startInteractionConsumer();
+startNotificationOutboxRelay();
 
 // Middlewares
 app.use(express.json());

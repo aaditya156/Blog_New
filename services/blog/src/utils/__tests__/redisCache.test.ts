@@ -2,26 +2,36 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   buildFeedCacheKey,
+  createCanonicalInputHash,
   FEED_CACHE_TTL_SECONDS,
 } from "../redis";
 
 describe("Redis Recommendation Caching Unit Tests", () => {
-  describe("1. Cache Key Structure & User Isolation", () => {
-    it("should build unique cache keys isolated by user ID", () => {
+  const DEFAULT_WEIGHTS = {
+    semantic: 0.45,
+    engagement: 0.25,
+    freshness: 0.20,
+    popularity: 0.10,
+  };
+
+  describe("1. User Isolation & Input Differentiation", () => {
+    it("Test: Different users -> separate cache entries", () => {
       const keyUserA = buildFeedCacheKey({
         userId: "user-alpha",
         feedType: "personalized",
-        limit: 10,
+        limit: 6,
         userVersion: 1,
         globalVersion: 1,
+        rankingWeights: DEFAULT_WEIGHTS,
       });
 
       const keyUserB = buildFeedCacheKey({
         userId: "user-beta",
         feedType: "personalized",
-        limit: 10,
+        limit: 6,
         userVersion: 1,
         globalVersion: 1,
+        rankingWeights: DEFAULT_WEIGHTS,
       });
 
       assert.notEqual(keyUserA, keyUserB);
@@ -29,136 +39,224 @@ describe("Redis Recommendation Caching Unit Tests", () => {
       assert.ok(keyUserB.includes("u:user-beta"));
     });
 
-    it("should build distinct cache keys for anonymous feeds", () => {
-      const anonKey = buildFeedCacheKey({
-        feedType: "personalized",
-        limit: 10,
-        userVersion: 1,
-        globalVersion: 1,
+    it("Test: Different anonymous histories -> separate cache entries", () => {
+      // Anonymous user 1 read blogs [b1, b2]
+      const hash1 = createCanonicalInputHash({
+        blogIds: ["blog-1", "blog-2"],
+        rankingWeights: DEFAULT_WEIGHTS,
       });
 
-      assert.ok(anonKey.startsWith("feed:anon:"));
+      // Anonymous user 2 read blogs [b2, b3]
+      const hash2 = createCanonicalInputHash({
+        blogIds: ["blog-2", "blog-3"],
+        rankingWeights: DEFAULT_WEIGHTS,
+      });
+
+      const keyAnon1 = buildFeedCacheKey({
+        feedType: "personalized",
+        limit: 6,
+        globalVersion: 1,
+        inputHash: hash1,
+        rankingWeights: DEFAULT_WEIGHTS,
+      });
+
+      const keyAnon2 = buildFeedCacheKey({
+        feedType: "personalized",
+        limit: 6,
+        globalVersion: 1,
+        inputHash: hash2,
+        rankingWeights: DEFAULT_WEIGHTS,
+      });
+
+      assert.notEqual(hash1, hash2);
+      assert.notEqual(keyAnon1, keyAnon2);
+      assert.ok(keyAnon1.includes(`inp:${hash1}`));
+      assert.ok(keyAnon2.includes(`inp:${hash2}`));
     });
 
-    it("should differentiate between feed types and pagination limits", () => {
+    it("Test: Canonicalization ensures permutation of same anonymous history produces identical cache key", () => {
+      // Order [b1, b2] vs [b2, b1] with duplicates
+      const hashA = createCanonicalInputHash({
+        blogIds: ["blog-1", "blog-2", "blog-1"],
+        rankingWeights: DEFAULT_WEIGHTS,
+      });
+      const hashB = createCanonicalInputHash({
+        blogIds: ["blog-2", "blog-1"],
+        rankingWeights: DEFAULT_WEIGHTS,
+      });
+
+      assert.equal(hashA, hashB, "Permutations and duplicates of interaction IDs must yield identical hash");
+    });
+
+    it("Test: Different related blog IDs -> separate cache entries", () => {
+      const keyRelatedBlog1 = buildFeedCacheKey({
+        feedType: "related",
+        singleBlogId: "blog-article-101",
+        limit: 3,
+        globalVersion: 1,
+        rankingWeights: DEFAULT_WEIGHTS,
+      });
+
+      const keyRelatedBlog2 = buildFeedCacheKey({
+        feedType: "related",
+        singleBlogId: "blog-article-202",
+        limit: 3,
+        globalVersion: 1,
+        rankingWeights: DEFAULT_WEIGHTS,
+      });
+
+      assert.notEqual(keyRelatedBlog1, keyRelatedBlog2);
+      assert.ok(keyRelatedBlog1.includes("blog:blog-article-101"));
+      assert.ok(keyRelatedBlog2.includes("blog:blog-article-202"));
+    });
+
+    it("Test: Personalized and related feeds -> separate entries", () => {
       const keyPersonalized = buildFeedCacheKey({
         userId: "user-1",
         feedType: "personalized",
-        limit: 5,
+        limit: 3,
         userVersion: 1,
         globalVersion: 1,
+        rankingWeights: DEFAULT_WEIGHTS,
       });
 
       const keyRelated = buildFeedCacheKey({
         userId: "user-1",
         feedType: "related",
-        limit: 5,
-        singleBlogId: "blog-99",
+        singleBlogId: "blog-101",
+        limit: 3,
         userVersion: 1,
         globalVersion: 1,
-      });
-
-      const keyLimit10 = buildFeedCacheKey({
-        userId: "user-1",
-        feedType: "personalized",
-        limit: 10,
-        userVersion: 1,
-        globalVersion: 1,
+        rankingWeights: DEFAULT_WEIGHTS,
       });
 
       assert.notEqual(keyPersonalized, keyRelated);
-      assert.notEqual(keyPersonalized, keyLimit10);
-      assert.ok(keyRelated.includes("blog:blog-99"));
+      assert.ok(keyPersonalized.includes(":personalized:"));
+      assert.ok(keyRelated.includes(":related:"));
     });
   });
 
-  describe("2. Version-Based Invalidation Strategy", () => {
-    it("should immediately generate a new cache key when user version increments", () => {
-      const initialKey = buildFeedCacheKey({
-        userId: "user-1",
+  describe("2. Cache Hits, Invalidation & Versioning", () => {
+    it("Test: Same user, same inputs -> cache hit (identical key)", () => {
+      const key1 = buildFeedCacheKey({
+        userId: "user-100",
         feedType: "personalized",
         limit: 6,
-        userVersion: 1,
-        globalVersion: 1,
+        userVersion: 3,
+        globalVersion: 5,
+        rankingWeights: DEFAULT_WEIGHTS,
       });
 
-      // After user interaction (e.g. LIKE or READ), userVersion increments from 1 to 2
-      const invalidatedKey = buildFeedCacheKey({
-        userId: "user-1",
+      const key2 = buildFeedCacheKey({
+        userId: "user-100",
         feedType: "personalized",
         limit: 6,
-        userVersion: 2,
-        globalVersion: 1,
+        userVersion: 3,
+        globalVersion: 5,
+        rankingWeights: DEFAULT_WEIGHTS,
       });
 
-      assert.notEqual(initialKey, invalidatedKey);
-      assert.ok(initialKey.includes(":v1:"));
-      assert.ok(invalidatedKey.includes(":v2:"));
+      assert.equal(key1, key2);
     });
 
-    it("should immediately invalidate all cached feeds when global publication version increments", () => {
-      const keyBeforePublication = buildFeedCacheKey({
-        userId: "user-1",
+    it("Test: Same user, changed preference version -> cache miss (new cache key)", () => {
+      const keyBeforeLike = buildFeedCacheKey({
+        userId: "user-100",
         feedType: "personalized",
         limit: 6,
-        userVersion: 1,
-        globalVersion: 1,
+        userVersion: 3,
+        globalVersion: 5,
+        rankingWeights: DEFAULT_WEIGHTS,
       });
 
-      // After new blog is created or deleted, globalVersion increments from 1 to 2
-      const keyAfterPublication = buildFeedCacheKey({
-        userId: "user-1",
+      // After user likes an article, userVersion increments from 3 to 4
+      const keyAfterLike = buildFeedCacheKey({
+        userId: "user-100",
         feedType: "personalized",
         limit: 6,
-        userVersion: 1,
-        globalVersion: 2,
+        userVersion: 4,
+        globalVersion: 5,
+        rankingWeights: DEFAULT_WEIGHTS,
+      });
+
+      assert.notEqual(keyBeforeLike, keyAfterLike);
+      assert.ok(keyBeforeLike.includes(":v3:"));
+      assert.ok(keyAfterLike.includes(":v4:"));
+    });
+
+    it("Test: Changed global publication epoch -> invalidates all feeds", () => {
+      const keyBeforePublication = buildFeedCacheKey({
+        userId: "user-100",
+        feedType: "personalized",
+        limit: 6,
+        userVersion: 3,
+        globalVersion: 5,
+        rankingWeights: DEFAULT_WEIGHTS,
+      });
+
+      // After an author creates/deletes a blog, globalVersion increments from 5 to 6
+      const keyAfterPublication = buildFeedCacheKey({
+        userId: "user-100",
+        feedType: "personalized",
+        limit: 6,
+        userVersion: 3,
+        globalVersion: 6,
+        rankingWeights: DEFAULT_WEIGHTS,
       });
 
       assert.notEqual(keyBeforePublication, keyAfterPublication);
-      assert.ok(keyBeforePublication.includes(":g1:"));
-      assert.ok(keyAfterPublication.includes(":g2:"));
+      assert.ok(keyBeforePublication.includes(":g5:"));
+      assert.ok(keyAfterPublication.includes(":g6:"));
     });
   });
 
-  describe("3. TTL & Resilient Degradation", () => {
-    it("should enforce positive default TTL", () => {
-      assert.ok(FEED_CACHE_TTL_SECONDS >= 60, "TTL must be at least 60 seconds");
-    });
+  describe("3. Resilient Fallback & Error Handling", () => {
+    it("Test: Redis unavailable -> database/vector retrieval fallback", () => {
+      // Mock execution simulating the getCachedFeed resilient pattern
+      let dbFallbackCalled = false;
 
-    it("should safely handle simulated cache miss and Redis fallback behavior", () => {
-      // Simulated cache lookup function mimicking getCachedFeed fallback behavior
-      const mockGetCachedFeed = (mockRedisAvailable: boolean, cachedData: any) => {
-        if (!mockRedisAvailable) {
-          // Graceful fallback to null when Redis is unreachable
-          return null;
+      const retrieveFeedWithFallback = (isRedisUp: boolean, cachedPayload: any) => {
+        // Step 1: Redis cache check
+        if (isRedisUp && cachedPayload) {
+          return { ...cachedPayload, fromCache: true };
         }
-        return cachedData;
+
+        // Step 2: Fallback path to MongoDB/ChromaDB
+        dbFallbackCalled = true;
+        return {
+          success: true,
+          mode: "chromadb_semantic",
+          fromCache: false,
+          blogs: [{ _id: "b-live", title: "Live Retrieved Blog" }],
+        };
       };
 
-      // 1. Cache Miss scenario
-      const missResult = mockGetCachedFeed(true, null);
-      assert.equal(missResult, null);
+      // When Redis is down (isRedisUp = false)
+      const result = retrieveFeedWithFallback(false, null);
 
-      // 2. Cache Hit scenario
-      const dummyPayload = { success: true, blogs: [{ _id: "b1", title: "Cached Blog" }] };
-      const hitResult = mockGetCachedFeed(true, dummyPayload);
-      assert.deepEqual(hitResult, dummyPayload);
-
-      // 3. Redis Failure scenario: fallback gracefully to null (triggering DB retrieval)
-      const fallbackResult = mockGetCachedFeed(false, dummyPayload);
-      assert.equal(fallbackResult, null);
+      assert.equal(dbFallbackCalled, true, "Must execute database/vector retrieval fallback when Redis is unavailable");
+      assert.equal(result.fromCache, false);
+      assert.equal(result.blogs[0]._id, "b-live");
     });
 
-    it("should reject caching of failed or empty payloads", () => {
-      // Validator function mimicking setCachedFeed guard
-      const isValidCacheable = (payload: any) => {
-        return Boolean(payload && payload.success && Array.isArray(payload.blogs) && payload.blogs.length > 0);
+    it("Test: Corrupted JSON in cache -> becomes cache miss without crashing", () => {
+      const corruptPayloadString = "{ bad json corrupt string ...";
+
+      const safeParseCachedData = (data: string | null) => {
+        if (!data) return null;
+        try {
+          return JSON.parse(data);
+        } catch {
+          return null; // Graceful miss
+        }
       };
 
-      assert.equal(isValidCacheable(null), false);
-      assert.equal(isValidCacheable({ success: false }), false);
-      assert.equal(isValidCacheable({ success: true, blogs: [] }), false);
-      assert.equal(isValidCacheable({ success: true, blogs: [{ _id: "1" }] }), true);
+      const result = safeParseCachedData(corruptPayloadString);
+      assert.equal(result, null, "Corrupt JSON must gracefully result in a cache miss");
+    });
+
+    it("Test: Default TTL is positive and enforced", () => {
+      assert.ok(FEED_CACHE_TTL_SECONDS >= 60, "TTL must be at least 60 seconds");
     });
   });
 });

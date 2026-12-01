@@ -5,13 +5,21 @@ import { UserPreference } from "../model/UserPreference";
 import { TryCatch } from "../utils/TryCatch";
 import { BlogAuthenticatedRequest } from "../middleware/isAuth";
 import { querySimilarBlogsFromChroma } from "../utils/chroma";
-import { rankCandidateBlogs } from "../utils/multiFactorRanking";
+import {
+  rankCandidateBlogs,
+  validateAndNormalizeVector,
+} from "../utils/multiFactorRanking";
 import { getRankingConfig } from "../utils/rankingConfig";
 import { publishInteractionEvent } from "../utils/interactionPublisher";
+import {
+  buildBlogLikedNotificationEvent,
+  enqueueAndPublishNotification,
+} from "../utils/notificationPublisher";
 import {
   getCachedFeed,
   setCachedFeed,
   buildFeedCacheKey,
+  createCanonicalInputHash,
   getUserFeedVersion,
   getGlobalFeedVersion,
   bumpUserFeedVersion,
@@ -59,7 +67,51 @@ export const getSemanticPersonalizedFeed = TryCatch(async (req: Request, res: Re
 
   const authUserId = (req as BlogAuthenticatedRequest).user?._id;
   const singleBlogId = (req.query.blogId as string) || req.body?.blogId;
-  const feedType = singleBlogId ? "related" : "personalized";
+  const feedType: "personalized" | "related" = singleBlogId ? "related" : "personalized";
+
+  // Pre-extract & canonicalize anonymous interaction inputs before cache lookup
+  let anonBlogIds: string[] | undefined;
+  let anonValidatedVector: number[] | null = null;
+
+  if (!authUserId && !singleBlogId) {
+    if (req.body && Array.isArray(req.body.blogIds)) {
+      anonBlogIds = req.body.blogIds;
+    } else if (req.query.blogIds) {
+      try {
+        const parsed = JSON.parse(req.query.blogIds as string);
+        if (Array.isArray(parsed)) anonBlogIds = parsed;
+      } catch {
+        anonBlogIds = (req.query.blogIds as string).split(",").map((s) => s.trim());
+      }
+    }
+
+    let candidateRawVector: any = null;
+    if (req.body && Array.isArray(req.body.userVector)) {
+      candidateRawVector = req.body.userVector;
+    } else if (req.query.userVector) {
+      try {
+        const parsed = typeof req.query.userVector === "string" ? JSON.parse(req.query.userVector) : req.query.userVector;
+        if (Array.isArray(parsed)) candidateRawVector = parsed;
+      } catch {
+        if (typeof req.query.userVector === "string") {
+          candidateRawVector = req.query.userVector.split(",").map((v) => Number(v.trim()));
+        }
+      }
+    }
+
+    if (candidateRawVector) {
+      anonValidatedVector = validateAndNormalizeVector(candidateRawVector);
+    }
+  }
+
+  const inputHash =
+    !authUserId && !singleBlogId
+      ? createCanonicalInputHash({
+          blogIds: anonBlogIds,
+          clientVector: anonValidatedVector || undefined,
+          rankingWeights: rankingConfig.weights,
+        })
+      : undefined;
 
   // Check Redis Cache before expensive vector retrieval & database queries
   const [userVersion, globalVersion] = await Promise.all([
@@ -74,6 +126,8 @@ export const getSemanticPersonalizedFeed = TryCatch(async (req: Request, res: Re
     singleBlogId,
     userVersion,
     globalVersion,
+    inputHash,
+    rankingWeights: rankingConfig.weights,
   });
 
   const cachedFeed = await getCachedFeed<any>(cacheKey);
@@ -85,8 +139,16 @@ export const getSemanticPersonalizedFeed = TryCatch(async (req: Request, res: Re
     });
   }
 
-  // 0. Server-Side Persistent Preference Check (if authenticated)
-  if (authUserId) {
+  // 1. Related Article Mode Takes Absolute Precedence
+  if (singleBlogId) {
+    excludeIds.add(singleBlogId);
+    const targetBlog = await Blog.findById(singleBlogId).lean();
+    if (targetBlog && targetBlog.embedding && targetBlog.embedding.length === 384) {
+      userVector = targetBlog.embedding;
+    }
+  } else if (authUserId) {
+    // 2. Authenticated Personalized Feed: Server-Side Preference Vector Exclusively
+    // Do NOT allow arbitrary client-provided vectors or history to override server preferences!
     const userPref = await UserPreference.findOne({ userId: authUserId }).lean();
     if (userPref) {
       // Exclude all previously consumed/interacted blogs
@@ -98,78 +160,35 @@ export const getSemanticPersonalizedFeed = TryCatch(async (req: Request, res: Re
         userVector = userPref.interestVector;
       }
     }
-  }
-
-  // 1. Validated userVector from body or query (Do not trust arbitrary non-384d vectors)
-  let candidateVector: number[] | null = null;
-  if (req.body && Array.isArray(req.body.userVector)) {
-    candidateVector = req.body.userVector.map((v: any) => Number(v)).filter((v: any) => !isNaN(v));
-  } else if (req.query.userVector) {
-    try {
-      const raw = req.query.userVector;
-      const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
-      if (Array.isArray(parsed)) {
-        candidateVector = parsed.map((v: any) => Number(v)).filter((v: any) => !isNaN(v));
-      }
-    } catch {
-      if (typeof req.query.userVector === "string") {
-        candidateVector = req.query.userVector
-          .split(",")
-          .map((v) => Number(v.trim()))
-          .filter((v) => !isNaN(v));
-      }
+  } else {
+    // 3. Anonymous Users: Clearly Defined Fallback Mechanisms
+    // Option A: Strictly validated client-provided vector (384 finite numbers)
+    if (anonValidatedVector) {
+      userVector = anonValidatedVector;
     }
-  }
 
-  if (candidateVector && candidateVector.length === 384) {
-    const norm = Math.sqrt(candidateVector.reduce((acc, val) => acc + val * val, 0)) || 1;
-    userVector = candidateVector.map((val) => val / norm);
-  }
+    // Option B: Client-provided interaction history (blogIds from localStorage)
+    if (!userVector && anonBlogIds && anonBlogIds.length > 0) {
+      anonBlogIds.forEach((id) => excludeIds.add(id));
+      const historyBlogs = await Blog.find({ _id: { $in: anonBlogIds }, isPublished: true }).lean();
+      const validEmbeddings = historyBlogs
+        .map((b) => b.embedding)
+        .filter((e) => Array.isArray(e) && e.length === 384);
 
-  // 2. Single blogId (e.g., "Related Articles" on Blog Detail page)
-  if (!userVector && singleBlogId) {
-    excludeIds.add(singleBlogId);
-    const targetBlog = await Blog.findById(singleBlogId).lean();
-    if (targetBlog && targetBlog.embedding && targetBlog.embedding.length === 384) {
-      userVector = targetBlog.embedding;
-    }
-  }
-
-  // 3. Array of blogIds (e.g., liked or recently read blogs history)
-  let historyBlogIds: string[] = [];
-  if (req.body && Array.isArray(req.body.blogIds)) {
-    historyBlogIds = req.body.blogIds;
-  } else if (req.query.blogIds) {
-    try {
-      const parsed = JSON.parse(req.query.blogIds as string);
-      if (Array.isArray(parsed)) historyBlogIds = parsed;
-    } catch {
-      historyBlogIds = (req.query.blogIds as string).split(",").map((s) => s.trim());
-    }
-  }
-
-  if (!userVector && historyBlogIds.length > 0) {
-    historyBlogIds.forEach((id) => excludeIds.add(id));
-    const historyBlogs = await Blog.find({ _id: { $in: historyBlogIds }, isPublished: true }).lean();
-    const validEmbeddings = historyBlogs
-      .map((b) => b.embedding)
-      .filter((e) => Array.isArray(e) && e.length === 384);
-
-    if (validEmbeddings.length > 0) {
-      // Mean-pooling: compute centroid of user's interaction embeddings
-      const centroid = new Array(384).fill(0);
-      for (const emb of validEmbeddings) {
-        for (let i = 0; i < 384; i++) {
-          centroid[i] += emb[i];
+      if (validEmbeddings.length > 0) {
+        // Mean-pooling: compute centroid of user's interaction embeddings
+        const centroid = new Array(384).fill(0);
+        for (const emb of validEmbeddings) {
+          for (let i = 0; i < 384; i++) {
+            centroid[i] += emb[i];
+          }
         }
+        userVector = validateAndNormalizeVector(centroid);
       }
-      // L2 Normalize
-      const norm = Math.sqrt(centroid.reduce((acc, val) => acc + val * val, 0)) || 1;
-      userVector = centroid.map((val) => val / norm);
     }
   }
 
-  // 4. Default seed vector if user has no history yet (e.g. use top trending article's embedding)
+  // 4. Cold-Start Default Seed Vector (if no vector established for either authenticated new user or anonymous)
   if (!userVector) {
     const topBlog = await Blog.findOne({ isPublished: true, "embedding.0": { $exists: true } })
       .sort({ score: -1, views: -1 })
@@ -413,12 +432,12 @@ export const toggleLikeBlog = TryCatch(async (req: BlogAuthenticatedRequest, res
 
   const isCurrentlyLiked = blog.likes.includes(userId);
   let isLiked = false;
-  let likesCount = 0;
+  let likesCount = blog.likesCount ?? blog.likes.length;
 
   if (isCurrentlyLiked) {
-    // Atomic unlike to eliminate race conditions
-    const updated = await Blog.findByIdAndUpdate(
-      id,
+    // Atomic conditional unlike: only succeeds if userId is currently in likes
+    const updated = await Blog.findOneAndUpdate(
+      { _id: id, likes: userId },
       {
         $pull: { likes: userId },
         $inc: { likesCount: -1 },
@@ -426,29 +445,39 @@ export const toggleLikeBlog = TryCatch(async (req: BlogAuthenticatedRequest, res
       { new: true }
     );
 
-    isLiked = false;
-    likesCount = Math.max(0, updated?.likesCount ?? (updated?.likes.length || 0));
+    if (updated) {
+      isLiked = false;
+      likesCount = Math.max(0, updated.likesCount ?? updated.likes.length);
 
-    // Persist UNLIKE interaction
-    await UserInteraction.create({
-      userId,
-      blogId: id,
-      interactionType: "UNLIKE",
-      timestamp: new Date(),
-    });
+      // Persist UNLIKE interaction after Blog state commit
+      await UserInteraction.create({
+        userId,
+        blogId: id,
+        interactionType: "UNLIKE",
+        timestamp: new Date(),
+      });
 
-    // Publish UNLIKE event asynchronously to RabbitMQ
-    await publishInteractionEvent({
-      eventId: `${userId}_${id}_UNLIKE_${Date.now()}`,
-      userId,
-      blogId: id,
-      interactionType: "UNLIKE",
-      timestamp: new Date().toISOString(),
-    });
+      // Publish UNLIKE event asynchronously to RabbitMQ
+      await publishInteractionEvent({
+        eventId: `${userId}_${id}_UNLIKE_${Date.now()}`,
+        userId,
+        blogId: id,
+        interactionType: "UNLIKE",
+        timestamp: new Date().toISOString(),
+      });
+
+      bumpUserFeedVersion(userId).catch(() => {});
+      bumpGlobalFeedVersion().catch(() => {});
+    } else {
+      // State was already changed by a concurrent request; return idempotent state without duplicate events
+      const latest = await Blog.findById(id).lean();
+      isLiked = latest ? latest.likes.includes(userId) : false;
+      likesCount = latest ? Math.max(0, latest.likesCount ?? latest.likes.length) : 0;
+    }
   } else {
-    // Atomic like to eliminate race conditions
-    const updated = await Blog.findByIdAndUpdate(
-      id,
+    // Atomic conditional like: only succeeds if userId is NOT already in likes
+    const updated = await Blog.findOneAndUpdate(
+      { _id: id, likes: { $ne: userId } },
       {
         $addToSet: { likes: userId },
         $inc: { likesCount: 1 },
@@ -456,30 +485,53 @@ export const toggleLikeBlog = TryCatch(async (req: BlogAuthenticatedRequest, res
       { new: true }
     );
 
-    isLiked = true;
-    likesCount = updated?.likesCount ?? (updated?.likes.length || 0);
+    if (updated) {
+      isLiked = true;
+      likesCount = updated.likesCount ?? updated.likes.length;
 
-    // Persist LIKE interaction
-    await UserInteraction.create({
-      userId,
-      blogId: id,
-      interactionType: "LIKE",
-      timestamp: new Date(),
-    });
+      // Persist LIKE interaction after Blog state commit
+      await UserInteraction.create({
+        userId,
+        blogId: id,
+        interactionType: "LIKE",
+        timestamp: new Date(),
+      });
 
-    // Publish LIKE event asynchronously to RabbitMQ
-    await publishInteractionEvent({
-      eventId: `${userId}_${id}_LIKE_${Date.now()}`,
-      userId,
-      blogId: id,
-      interactionType: "LIKE",
-      timestamp: new Date().toISOString(),
-    });
+      // Publish LIKE interaction event asynchronously to RabbitMQ
+      await publishInteractionEvent({
+        eventId: `${userId}_${id}_LIKE_${Date.now()}`,
+        userId,
+        blogId: id,
+        interactionType: "LIKE",
+        timestamp: new Date().toISOString(),
+      });
+
+      // Publish BLOG_LIKED notification event via Outbox + ConfirmChannel (suppressed for self-likes)
+      const notificationEvent = buildBlogLikedNotificationEvent({
+        actorId: userId,
+        actorName: req.user?.name,
+        recipientId: updated.authorId,
+        blogId: id,
+        blogTitle: updated.title,
+      });
+
+      if (notificationEvent) {
+        await enqueueAndPublishNotification(notificationEvent, { timeoutMs: 2000 }).catch(
+          (err) => {
+            console.error("[Blog Controller] Failed to enqueue notification outbox event:", err);
+          }
+        );
+      }
+
+      bumpUserFeedVersion(userId).catch(() => {});
+      bumpGlobalFeedVersion().catch(() => {});
+    } else {
+      // Repeated concurrent like that did not change state: suppress duplicate interactions/notifications
+      const latest = await Blog.findById(id).lean();
+      isLiked = latest ? latest.likes.includes(userId) : true;
+      likesCount = latest ? latest.likesCount ?? latest.likes.length : likesCount;
+    }
   }
-
-  // Invalidate cached recommendations for user & global engagement
-  bumpUserFeedVersion(userId).catch(() => {});
-  bumpGlobalFeedVersion().catch(() => {});
 
   return res.status(200).json({
     success: true,
