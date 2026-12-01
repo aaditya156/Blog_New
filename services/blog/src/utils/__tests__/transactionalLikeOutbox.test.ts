@@ -97,13 +97,24 @@ describe("Transactional Like + Outbox Atomicity Tests (In-Memory Transaction Har
     };
   }
 
-  it("1. Blog update, interaction, and both outbox records commit together", async () => {
-    const { deps, getState } = createTransactionalStore();
+  it("1. Blog update, interaction, and both PENDING outbox records commit together without calling RabbitMQ", async () => {
+    let rabbitCalled = false;
+    const { deps, getState } = createTransactionalStore({
+      publishInteraction: async () => {
+        rabbitCalled = true;
+        return true;
+      },
+      publishNotification: async () => {
+        rabbitCalled = true;
+        return true;
+      },
+    });
     const res = await executeTransactionalLike(
       { blogId: "blog-1", userId: "reader-B", actorName: "Reader B" },
       deps
     );
 
+    assert.equal(rabbitCalled, false, "Like API must NOT call RabbitMQ directly");
     assert.equal(res.changed, true);
     assert.equal(res.isLiked, true);
     assert.equal(res.likesCount, 1);
@@ -111,8 +122,8 @@ describe("Transactional Like + Outbox Atomicity Tests (In-Memory Transaction Har
     const state = getState();
     assert.deepEqual(state.blog.likes, ["reader-B"]);
     assert.equal(state.interactions.length, 1);
-    assert.equal(state.interactionOutbox[0].status, "PUBLISHED");
-    assert.equal(state.notificationOutbox[0].status, "PUBLISHED");
+    assert.equal(state.interactionOutbox[0].status, "PENDING");
+    assert.equal(state.notificationOutbox[0].status, "PENDING");
   });
 
   it("2. Outbox insertion failure rolls back the Blog like update and UserInteraction", async () => {

@@ -199,10 +199,10 @@ const defaultStore: InteractionOutboxStore = {
 };
 
 /**
- * Persists a UserInteraction + InteractionOutbox entry (atomically via transaction when supported),
- * then attempts immediate RabbitMQ ConfirmChannel publication.
+ * Persists a UserInteraction + InteractionOutbox entry (atomically via transaction when supported)
+ * with status PENDING, leaving RabbitMQ ConfirmChannel publication solely to the background relay.
  */
-export async function recordAndPublishInteraction(
+export async function recordInteractionWithOutbox(
   params: {
     userId: string;
     blogId: string;
@@ -213,9 +213,6 @@ export async function recordAndPublishInteraction(
   },
   deps?: {
     store?: InteractionOutboxStore;
-    publisher?: (event: InteractionEventMessage) => Promise<boolean>;
-    channelOverride?: amqp.ConfirmChannel | null;
-    timeoutMs?: number;
   }
 ): Promise<{ interactionId: string; eventId: string; published: boolean }> {
   const store = deps?.store || defaultStore;
@@ -245,36 +242,30 @@ export async function recordAndPublishInteraction(
     payload,
   });
 
-  const publishFn =
-    deps?.publisher ||
-    ((evt: InteractionEventMessage) =>
-      publishInteractionEvent(evt, {
-        ...(deps && "channelOverride" in deps ? { channelOverride: deps.channelOverride ?? undefined } : {}),
-        timeoutMs: deps?.timeoutMs,
-      }));
+  return { interactionId, eventId, published: false };
+}
 
-  let published = false;
-  try {
-    published =
-      deps && "channelOverride" in deps && deps.channelOverride === null
-        ? false
-        : await publishFn(payload);
-  } catch {
-    published = false;
+/**
+ * Backwards-compatible alias for recordInteractionWithOutbox.
+ * Does not publish to RabbitMQ synchronously; background relay publishes PENDING records.
+ */
+export async function recordAndPublishInteraction(
+  params: {
+    userId: string;
+    blogId: string;
+    interactionType: InteractionType;
+    timestamp?: Date;
+    metadata?: Record<string, any>;
+    eventId?: string;
+  },
+  deps?: {
+    store?: InteractionOutboxStore;
+    publisher?: (event: InteractionEventMessage) => Promise<boolean>;
+    channelOverride?: amqp.ConfirmChannel | null;
+    timeoutMs?: number;
   }
-
-  if (published) {
-    await store.markPublished(eventId);
-  } else {
-    await store.markRetry(
-      eventId,
-      1,
-      "Initial broker publish failed or unavailable",
-      new Date(Date.now() + 2000)
-    );
-  }
-
-  return { interactionId, eventId, published };
+): Promise<{ interactionId: string; eventId: string; published: boolean }> {
+  return recordInteractionWithOutbox(params, { store: deps?.store });
 }
 
 /**

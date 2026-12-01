@@ -255,21 +255,6 @@ export async function executeTransactionalLike(
     return { changed: false, isLiked: latest.isLiked, likesCount: latest.likesCount };
   }
 
-  // Post-commit RabbitMQ dispatch (best-effort immediate; outbox relays handle outages)
-  if (committedInteractionEvent) {
-    const evt = committedInteractionEvent as InteractionEventMessage;
-    const ok = await deps.publishInteraction(evt).catch(() => false);
-    if (ok) await deps.markInteractionPublished(evt.eventId).catch(() => {});
-    else await deps.markInteractionRetry(evt.eventId).catch(() => {});
-  }
-
-  if (committedNotificationEvent) {
-    const evt = committedNotificationEvent as BlogNotificationEvent;
-    const ok = await deps.publishNotification(evt).catch(() => false);
-    if (ok) await deps.markNotificationPublished(evt.eventId).catch(() => {});
-    else await deps.markNotificationRetry(evt.eventId).catch(() => {});
-  }
-
   return {
     changed: true,
     isLiked: true,
@@ -337,13 +322,6 @@ export async function executeTransactionalUnlike(
   if (!changed) {
     const latest = await deps.getBlogLikeState(blogId, userId);
     return { changed: false, isLiked: latest.isLiked, likesCount: latest.likesCount };
-  }
-
-  if (committedInteractionEvent) {
-    const evt = committedInteractionEvent as InteractionEventMessage;
-    const ok = await deps.publishInteraction(evt).catch(() => false);
-    if (ok) await deps.markInteractionPublished(evt.eventId).catch(() => {});
-    else await deps.markInteractionRetry(evt.eventId).catch(() => {});
   }
 
   return {

@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  recordInteractionWithOutbox,
   recordAndPublishInteraction,
   processPendingInteractionOutbox,
   InteractionOutboxStore,
@@ -98,9 +99,9 @@ describe("Interaction Outbox & Relay Reliability Tests", () => {
     };
   }
 
-  it("1. Persists interaction + outbox record and marks PUBLISHED after broker confirmation", async () => {
+  it("1. Persists interaction + PENDING outbox record without calling RabbitMQ publisher, then relay publishes", async () => {
     const store = createInMemoryInteractionOutboxStore();
-    const publishedEvents: any[] = [];
+    let publisherCallCount = 0;
 
     const res = await recordAndPublishInteraction(
       {
@@ -111,39 +112,62 @@ describe("Interaction Outbox & Relay Reliability Tests", () => {
       },
       {
         store,
-        publisher: async (evt) => {
-          publishedEvents.push(evt);
+        publisher: async () => {
+          publisherCallCount++;
           return true;
         },
       }
     );
 
-    assert.equal(res.published, true);
+    // API path must NOT invoke RabbitMQ publisher
+    assert.equal(publisherCallCount, 0);
+    assert.equal(res.published, false);
     assert.equal(res.eventId, "evt-like-fixed-1");
     assert.equal(store.interactions.length, 1);
+    assert.equal(store.outbox.get("evt-like-fixed-1").status, "PENDING");
+
+    // Background relay publishes the pending event
+    const publishedEvents: any[] = [];
+    const relayRes = await processPendingInteractionOutbox({
+      store,
+      now: new Date(Date.now() + 1000),
+      publisher: async (evt) => {
+        publishedEvents.push(evt);
+        return true;
+      },
+    });
+
+    assert.deepEqual(relayRes, { claimed: 1, published: 1, failed: 0 });
     assert.equal(publishedEvents.length, 1);
     assert.equal(store.outbox.get("evt-like-fixed-1").status, "PUBLISHED");
     assert.ok(store.outbox.get("evt-like-fixed-1").publishedAt instanceof Date);
   });
 
-  it("2. RabbitMQ unavailable during publishing: keeps outbox PENDING and preserves eventId until relay recovers", async () => {
+  it("2. RabbitMQ unavailable during relay: keeps outbox PENDING and preserves eventId until relay recovers", async () => {
     const store = createInMemoryInteractionOutboxStore();
 
-    const res = await recordAndPublishInteraction(
+    const res = await recordInteractionWithOutbox(
       {
         userId: "user-2",
         blogId: "blog-9",
         interactionType: "READ",
         eventId: "evt-read-outage-1",
       },
-      {
-        store,
-        publisher: async () => false,
-      }
+      { store }
     );
 
     assert.equal(res.published, false);
     const row = store.outbox.get("evt-read-outage-1");
+    assert.equal(row.status, "PENDING");
+    assert.equal(row.retryCount, 0);
+
+    // First relay cycle fails (RabbitMQ down) -> increments retryCount
+    const failedRelay = await processPendingInteractionOutbox({
+      store,
+      now: new Date(Date.now() + 100),
+      publisher: async () => false,
+    });
+    assert.deepEqual(failedRelay, { claimed: 1, published: 0, failed: 0 });
     assert.equal(row.status, "PENDING");
     assert.equal(row.retryCount, 1);
 

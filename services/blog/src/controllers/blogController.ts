@@ -10,7 +10,7 @@ import {
   validateAndNormalizeVector,
 } from "../utils/multiFactorRanking";
 import { getRankingConfig } from "../utils/rankingConfig";
-import { recordAndPublishInteraction } from "../utils/interactionOutbox";
+import { recordInteractionWithOutbox } from "../utils/interactionOutbox";
 import {
   executeTransactionalLike,
   executeTransactionalUnlike,
@@ -512,17 +512,14 @@ export const trackBlogInteraction = TryCatch(async (req: BlogAuthenticatedReques
     scrollDepth: typeof scrollDepth === "number" ? scrollDepth : 0,
   };
 
-  // Persist interaction + InteractionOutbox atomically and attempt confirmed publish
-  const { interactionId } = await recordAndPublishInteraction(
-    {
-      userId,
-      blogId,
-      interactionType: type,
-      timestamp: new Date(),
-      metadata,
-    },
-    { timeoutMs: 2000 }
-  );
+  // Persist interaction + InteractionOutbox atomically; background relay handles RabbitMQ publish
+  const { interactionId } = await recordInteractionWithOutbox({
+    userId,
+    blogId,
+    interactionType: type,
+    timestamp: new Date(),
+    metadata,
+  });
 
   // Invalidate cached recommendations for user
   bumpUserFeedVersion(userId).catch(() => {});
