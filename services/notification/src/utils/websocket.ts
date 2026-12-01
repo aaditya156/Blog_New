@@ -4,6 +4,7 @@ import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import { WebSocketServer, WebSocket } from "ws";
 import { Notification } from "../model/Notification";
+import { getJwtSecret } from "./env";
 
 export interface TrackedWebSocket extends WebSocket {
   userId?: string;
@@ -40,7 +41,7 @@ export function verifyWebSocketToken(token: string | null | undefined): WebSocke
     return { valid: false, reason: "Missing authentication token" };
   }
 
-  const jwtSecret = process.env.JWT_SECRET || "your_jwt_super_secret_key_123";
+  const jwtSecret = getJwtSecret();
 
   try {
     const decoded = jwt.verify(token.trim(), jwtSecret) as {

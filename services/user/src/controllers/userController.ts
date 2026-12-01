@@ -5,9 +5,10 @@ import { User } from "../model/User";
 import { TryCatch } from "../utils/TryCatch";
 import { AuthenticatedRequest } from "../middleware/isAuth";
 import { verifyGoogleToken } from "../utils/GoogleConfig";
+import { getJwtSecret } from "../utils/env";
 
 const generateToken = (id: string): string => {
-  const secret = process.env.JWT_SECRET || "your_jwt_super_secret_key_123";
+  const secret = getJwtSecret();
   return jwt.sign({ id }, secret, { expiresIn: "7d" });
 };
 

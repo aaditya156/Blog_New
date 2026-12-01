@@ -6,10 +6,13 @@ import { connectDB } from "./utils/db";
 import { startRabbitMQConsumer } from "./utils/consumer";
 import { startInteractionConsumer } from "./utils/interactionConsumer";
 import { startNotificationOutboxRelay, stopNotificationOutboxRelay } from "./utils/notificationPublisher";
+import { startInteractionOutboxRelay, stopInteractionOutboxRelay } from "./utils/interactionOutbox";
 import { getRedisClient, isRedisHealthy, closeRedisClient } from "./utils/redis";
+import { validateStartupEnv } from "./utils/env";
 import blogRoutes from "./routes/blogRoutes";
 
 dotenv.config();
+validateStartupEnv("Blog Service");
 
 const app = express();
 const PORT = process.env.PORT || 4003;
@@ -20,6 +23,7 @@ getRedisClient();
 startRabbitMQConsumer();
 startInteractionConsumer();
 startNotificationOutboxRelay();
+startInteractionOutboxRelay();
 
 // Middlewares
 app.use(express.json());
@@ -62,6 +66,7 @@ const server = app.listen(PORT, () => {
 const gracefulShutdown = async (signal: string) => {
   console.log(`[Blog Service] Received ${signal}. Shutting down cleanly...`);
   stopNotificationOutboxRelay();
+  stopInteractionOutboxRelay();
   server.close(async () => {
     try {
       await closeRedisClient();

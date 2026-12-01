@@ -2,9 +2,11 @@ import express, { Request, Response, NextFunction } from "express";
 import dotenv from "dotenv";
 import cors from "cors";
 import { connectDB } from "./utils/db";
+import { validateStartupEnv } from "./utils/env";
 import userRoutes from "./routes/userRoutes";
 
 dotenv.config();
+validateStartupEnv("User Service");
 
 const app = express();
 const PORT = process.env.PORT || 4001;

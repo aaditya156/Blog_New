@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
+import { getJwtSecret } from "../utils/env";
 
 export interface AuthorUserPayload {
   _id: string;
@@ -31,7 +32,7 @@ export const isAuth = async (
     }
 
     const token = authHeader.split(" ")[1];
-    const jwtSecret = process.env.JWT_SECRET || "your_jwt_super_secret_key_123";
+    const jwtSecret = getJwtSecret();
 
     const decoded = jwt.verify(token, jwtSecret) as { id: string; name?: string; email?: string; role?: string };
 

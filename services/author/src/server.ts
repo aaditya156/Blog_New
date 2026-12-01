@@ -3,9 +3,11 @@ import dotenv from "dotenv";
 import cors from "cors";
 import { connectDB } from "./utils/db";
 import { connectRabbitMQ } from "./utils/rabbitmq";
+import { validateStartupEnv } from "./utils/env";
 import authorRoutes from "./routes/authorRoutes";
 
 dotenv.config();
+validateStartupEnv("Author Service");
 
 const app = express();
 const PORT = process.env.PORT || 4002;

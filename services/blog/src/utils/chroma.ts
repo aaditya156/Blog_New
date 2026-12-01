@@ -76,6 +76,7 @@ export const upsertBlogToChroma = async (
     console.log(`[ChromaDB] Successfully indexed vector for blog ${blogId}`);
   } catch (error) {
     console.error(`[ChromaDB] Error upserting embedding for blog ${blogId}:`, error);
+    throw error;
   }
 };
 
@@ -91,6 +92,7 @@ export const deleteBlogFromChroma = async (blogId: string): Promise<void> => {
     console.log(`[ChromaDB] Successfully deleted vector for blog ${blogId}`);
   } catch (error) {
     console.error(`[ChromaDB] Error deleting blog ${blogId} from Chroma:`, error);
+    throw error;
   }
 };
 

@@ -5,9 +5,11 @@ import mongoose from "mongoose";
 import { connectDB, disconnectDB } from "./utils/db";
 import { closeRabbitConnection, startNotificationConsumer } from "./utils/rabbitmq";
 import { wsManager } from "./utils/websocket";
+import { validateStartupEnv } from "./utils/env";
 import notificationRoutes from "./routes/notificationRoutes";
 
 dotenv.config();
+validateStartupEnv("Notification Service");
 
 const app = express();
 const PORT = process.env.PORT || 4004;

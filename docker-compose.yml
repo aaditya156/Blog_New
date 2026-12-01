@@ -6,10 +6,17 @@ services:
     image: mongo:6.0
     container_name: blog_mongodb
     restart: always
+    command: ["mongod", "--replSet", "rs0", "--bind_all"]
     ports:
       - "27017:27017"
     volumes:
       - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "try { if (rs.status().myState === 1) quit(0); } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'mongo:27017' }] }); } quit(1);"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
     networks:
       - blog_network
 
@@ -24,8 +31,8 @@ services:
       - "5672:5672"     # AMQP protocol
       - "15672:15672"   # RabbitMQ Management Web UI
     environment:
-      RABBITMQ_DEFAULT_USER: guest
-      RABBITMQ_DEFAULT_PASS: guest
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?RABBITMQ_USER is required}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD is required}
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
     networks:
@@ -77,18 +84,20 @@ services:
       - "4001:4001"
     environment:
       PORT: 4001
-      MONGO_URI: mongodb://mongo:27017/blog_user_db
-      JWT_SECRET: supersecretjwtkey123
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      MONGO_URI: mongodb://mongo:27017/blog_user_db?replicaSet=rs0
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:?RABBITMQ_USER is required}:${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD is required}@rabbitmq:5672
       CLIENT_URL: http://localhost:3000
-      CLOUDINARY_CLOUD_NAME: oikuwsgd
-      CLOUDINARY_API_KEY: 286656294931583
-      CLOUDINARY_API_SECRET: zn4r1DfNeoVmISOLot2GT-hp85Y
-      GOOGLE_CLIENT_ID: 681297892171-akjh6irn2la3ndglnvnq675sbtfkhov1.apps.googleusercontent.com
-      GOOGLE_CLIENT_SECRET: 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
+      CLOUDINARY_CLOUD_NAME: ${CLOUDINARY_CLOUD_NAME:-}
+      CLOUDINARY_API_KEY: ${CLOUDINARY_API_KEY:-}
+      CLOUDINARY_API_SECRET: ${CLOUDINARY_API_SECRET:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
     depends_on:
-      - mongo
-      - rabbitmq
+      mongo:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_started
     networks:
       - blog_network
 
@@ -105,18 +114,20 @@ services:
       - "4002:4002"
     environment:
       PORT: 4002
-      MONGO_URI: mongodb://mongo:27017/blog_author_db
-      JWT_SECRET: supersecretjwtkey123
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      MONGO_URI: mongodb://mongo:27017/blog_author_db?replicaSet=rs0
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:?RABBITMQ_USER is required}:${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD is required}@rabbitmq:5672
       CLIENT_URL: http://localhost:3000
-      CLOUDINARY_CLOUD_NAME: oikuwsgd
-      CLOUDINARY_API_KEY: 286656294931583
-      CLOUDINARY_API_SECRET: zn4r1DfNeoVmISOLot2GT-hp85Y
-      GOOGLE_CLIENT_ID: 681297892171-akjh6irn2la3ndglnvnq675sbtfkhov1.apps.googleusercontent.com
-      GOOGLE_CLIENT_SECRET: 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
+      CLOUDINARY_CLOUD_NAME: ${CLOUDINARY_CLOUD_NAME:-}
+      CLOUDINARY_API_KEY: ${CLOUDINARY_API_KEY:-}
+      CLOUDINARY_API_SECRET: ${CLOUDINARY_API_SECRET:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
     depends_on:
-      - mongo
-      - rabbitmq
+      mongo:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_started
     networks:
       - blog_network
 
@@ -133,20 +144,24 @@ services:
       - "4003:4003"
     environment:
       PORT: 4003
-      MONGO_URI: mongodb://mongo:27017/blog_read_db
-      JWT_SECRET: supersecretjwtkey123
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      MONGO_URI: mongodb://mongo:27017/blog_read_db?replicaSet=rs0
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:?RABBITMQ_USER is required}:${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD is required}@rabbitmq:5672
       CHROMA_URL: http://chromadb:8000
       REDIS_URL: redis://redis:6379
       CLIENT_URL: http://localhost:3000
-      CLOUDINARY_CLOUD_NAME: oikuwsgd
-      CLOUDINARY_API_KEY: 286656294931583
-      CLOUDINARY_API_SECRET: zn4r1DfNeoVmISOLot2GT-hp85Y
+      CLOUDINARY_CLOUD_NAME: ${CLOUDINARY_CLOUD_NAME:-}
+      CLOUDINARY_API_KEY: ${CLOUDINARY_API_KEY:-}
+      CLOUDINARY_API_SECRET: ${CLOUDINARY_API_SECRET:-}
     depends_on:
-      - mongo
-      - rabbitmq
-      - chromadb
-      - redis
+      mongo:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_started
+      chromadb:
+        condition: service_started
+      redis:
+        condition: service_started
     networks:
       - blog_network
 
@@ -163,13 +178,15 @@ services:
       - "4004:4004"
     environment:
       PORT: 4004
-      MONGO_URI: mongodb://mongo:27017/blog_notification_db
-      JWT_SECRET: supersecretjwtkey123
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      MONGO_URI: mongodb://mongo:27017/blog_notification_db?replicaSet=rs0
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:?RABBITMQ_USER is required}:${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD is required}@rabbitmq:5672
       CLIENT_URL: http://localhost:3000
     depends_on:
-      - mongo
-      - rabbitmq
+      mongo:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_started
     networks:
       - blog_network
 

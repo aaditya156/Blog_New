@@ -10,11 +10,11 @@ import {
   validateAndNormalizeVector,
 } from "../utils/multiFactorRanking";
 import { getRankingConfig } from "../utils/rankingConfig";
-import { publishInteractionEvent } from "../utils/interactionPublisher";
+import { recordAndPublishInteraction } from "../utils/interactionOutbox";
 import {
-  buildBlogLikedNotificationEvent,
-  enqueueAndPublishNotification,
-} from "../utils/notificationPublisher";
+  executeTransactionalLike,
+  executeTransactionalUnlike,
+} from "../utils/transactionalLike";
 import {
   getCachedFeed,
   setCachedFeed,
@@ -435,101 +435,24 @@ export const toggleLikeBlog = TryCatch(async (req: BlogAuthenticatedRequest, res
   let likesCount = blog.likesCount ?? blog.likes.length;
 
   if (isCurrentlyLiked) {
-    // Atomic conditional unlike: only succeeds if userId is currently in likes
-    const updated = await Blog.findOneAndUpdate(
-      { _id: id, likes: userId },
-      {
-        $pull: { likes: userId },
-        $inc: { likesCount: -1 },
-      },
-      { new: true }
-    );
-
-    if (updated) {
-      isLiked = false;
-      likesCount = Math.max(0, updated.likesCount ?? updated.likes.length);
-
-      // Persist UNLIKE interaction after Blog state commit
-      await UserInteraction.create({
-        userId,
-        blogId: id,
-        interactionType: "UNLIKE",
-        timestamp: new Date(),
-      });
-
-      // Publish UNLIKE event asynchronously to RabbitMQ
-      await publishInteractionEvent({
-        eventId: `${userId}_${id}_UNLIKE_${Date.now()}`,
-        userId,
-        blogId: id,
-        interactionType: "UNLIKE",
-        timestamp: new Date().toISOString(),
-      });
-
+    const result = await executeTransactionalUnlike({ blogId: id, userId });
+    isLiked = result.isLiked;
+    likesCount = result.likesCount;
+    if (result.changed) {
       bumpUserFeedVersion(userId).catch(() => {});
       bumpGlobalFeedVersion().catch(() => {});
-    } else {
-      // State was already changed by a concurrent request; return idempotent state without duplicate events
-      const latest = await Blog.findById(id).lean();
-      isLiked = latest ? latest.likes.includes(userId) : false;
-      likesCount = latest ? Math.max(0, latest.likesCount ?? latest.likes.length) : 0;
     }
   } else {
-    // Atomic conditional like: only succeeds if userId is NOT already in likes
-    const updated = await Blog.findOneAndUpdate(
-      { _id: id, likes: { $ne: userId } },
-      {
-        $addToSet: { likes: userId },
-        $inc: { likesCount: 1 },
-      },
-      { new: true }
-    );
-
-    if (updated) {
-      isLiked = true;
-      likesCount = updated.likesCount ?? updated.likes.length;
-
-      // Persist LIKE interaction after Blog state commit
-      await UserInteraction.create({
-        userId,
-        blogId: id,
-        interactionType: "LIKE",
-        timestamp: new Date(),
-      });
-
-      // Publish LIKE interaction event asynchronously to RabbitMQ
-      await publishInteractionEvent({
-        eventId: `${userId}_${id}_LIKE_${Date.now()}`,
-        userId,
-        blogId: id,
-        interactionType: "LIKE",
-        timestamp: new Date().toISOString(),
-      });
-
-      // Publish BLOG_LIKED notification event via Outbox + ConfirmChannel (suppressed for self-likes)
-      const notificationEvent = buildBlogLikedNotificationEvent({
-        actorId: userId,
-        actorName: req.user?.name,
-        recipientId: updated.authorId,
-        blogId: id,
-        blogTitle: updated.title,
-      });
-
-      if (notificationEvent) {
-        await enqueueAndPublishNotification(notificationEvent, { timeoutMs: 2000 }).catch(
-          (err) => {
-            console.error("[Blog Controller] Failed to enqueue notification outbox event:", err);
-          }
-        );
-      }
-
+    const result = await executeTransactionalLike({
+      blogId: id,
+      userId,
+      actorName: req.user?.name,
+    });
+    isLiked = result.isLiked;
+    likesCount = result.likesCount;
+    if (result.changed) {
       bumpUserFeedVersion(userId).catch(() => {});
       bumpGlobalFeedVersion().catch(() => {});
-    } else {
-      // Repeated concurrent like that did not change state: suppress duplicate interactions/notifications
-      const latest = await Blog.findById(id).lean();
-      isLiked = latest ? latest.likes.includes(userId) : true;
-      likesCount = latest ? latest.likesCount ?? latest.likes.length : likesCount;
     }
   }
 
@@ -584,27 +507,22 @@ export const trackBlogInteraction = TryCatch(async (req: BlogAuthenticatedReques
     }
   }
 
-  // Persist interaction document
-  const interaction = await UserInteraction.create({
-    userId,
-    blogId,
-    interactionType: type,
-    timestamp: new Date(),
-    metadata: {
-      dwellTimeMs: typeof dwellTimeMs === "number" ? dwellTimeMs : 0,
-      scrollDepth: typeof scrollDepth === "number" ? scrollDepth : 0,
-    },
-  });
+  const metadata = {
+    dwellTimeMs: typeof dwellTimeMs === "number" ? dwellTimeMs : 0,
+    scrollDepth: typeof scrollDepth === "number" ? scrollDepth : 0,
+  };
 
-  // Publish interaction event to RabbitMQ
-  await publishInteractionEvent({
-    eventId: `${userId}_${blogId}_${type}_${Date.now()}`,
-    userId,
-    blogId,
-    interactionType: type,
-    timestamp: interaction.timestamp.toISOString(),
-    metadata: interaction.metadata,
-  });
+  // Persist interaction + InteractionOutbox atomically and attempt confirmed publish
+  const { interactionId } = await recordAndPublishInteraction(
+    {
+      userId,
+      blogId,
+      interactionType: type,
+      timestamp: new Date(),
+      metadata,
+    },
+    { timeoutMs: 2000 }
+  );
 
   // Invalidate cached recommendations for user
   bumpUserFeedVersion(userId).catch(() => {});
@@ -612,7 +530,7 @@ export const trackBlogInteraction = TryCatch(async (req: BlogAuthenticatedReques
   return res.status(200).json({
     success: true,
     tracked: true,
-    interactionId: interaction._id,
+    interactionId,
   });
 });
 
