@@ -40,7 +40,7 @@ export function verifyWebSocketToken(token: string | null | undefined): WebSocke
     return { valid: false, reason: "Missing authentication token" };
   }
 
-  const jwtSecret = process.env.JWT_SECRET || "supersecretjwtkey123";
+  const jwtSecret = process.env.JWT_SECRET || "your_jwt_super_secret_key_123";
 
   try {
     const decoded = jwt.verify(token.trim(), jwtSecret) as {

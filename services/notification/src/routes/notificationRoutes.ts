@@ -14,7 +14,7 @@ router.use(isAuth);
 
 router.get("/", getNotifications);
 router.get("/unread", getUnreadNotifications);
-router.patch("/:id/read", markNotificationAsRead);
 router.patch("/read-all", markAllNotificationsAsRead);
+router.patch("/:id/read", markNotificationAsRead);
 
 export default router;

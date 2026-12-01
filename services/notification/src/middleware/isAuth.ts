@@ -28,7 +28,7 @@ export const isAuth = async (
     }
 
     const token = authHeader.split(" ")[1];
-    const jwtSecret = process.env.JWT_SECRET || "supersecretjwtkey123";
+    const jwtSecret = process.env.JWT_SECRET || "your_jwt_super_secret_key_123";
 
     const decoded = jwt.verify(token, jwtSecret) as {
       id?: string;

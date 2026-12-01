@@ -1,11 +1,12 @@
 import express, { Request, Response, NextFunction } from "express";
 import dotenv from "dotenv";
 import cors from "cors";
+import mongoose from "mongoose";
 import { connectDB } from "./utils/db";
 import { startRabbitMQConsumer } from "./utils/consumer";
 import { startInteractionConsumer } from "./utils/interactionConsumer";
-import { startNotificationOutboxRelay } from "./utils/notificationPublisher";
-import { getRedisClient, isRedisHealthy } from "./utils/redis";
+import { startNotificationOutboxRelay, stopNotificationOutboxRelay } from "./utils/notificationPublisher";
+import { getRedisClient, isRedisHealthy, closeRedisClient } from "./utils/redis";
 import blogRoutes from "./routes/blogRoutes";
 
 dotenv.config();
@@ -54,6 +55,24 @@ app.use((err: any, req: Request, res: Response, next: NextFunction) => {
   });
 });
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`📖 [Blog Service] running on http://localhost:${PORT}`);
 });
+
+const gracefulShutdown = async (signal: string) => {
+  console.log(`[Blog Service] Received ${signal}. Shutting down cleanly...`);
+  stopNotificationOutboxRelay();
+  server.close(async () => {
+    try {
+      await closeRedisClient();
+      await mongoose.disconnect().catch(() => {});
+      process.exit(0);
+    } catch {
+      process.exit(1);
+    }
+  });
+  setTimeout(() => process.exit(1), 10000);
+};
+
+process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+process.on("SIGINT", () => gracefulShutdown("SIGINT"));

@@ -256,3 +256,15 @@ export const setCachedFeed = async (
     return false;
   }
 };
+
+export const closeRedisClient = async (): Promise<void> => {
+  if (!redisClient) return;
+  try {
+    await redisClient.quit();
+  } catch {
+    redisClient.disconnect();
+  } finally {
+    redisClient = null;
+    isConnected = false;
+  }
+};
